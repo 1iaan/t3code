@@ -126,6 +126,7 @@ export const change = Effect.fn("DeviceResources.change")(function* (
 const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(function* (
   sessionId: string,
   kind: "workspace" | "model",
+  threadId?: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const now = DateTime.formatIso(yield* DateTime.now);
@@ -133,6 +134,13 @@ const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(fun
     SELECT r.provider_instance_id AS instanceId, r.resource_id AS id
     FROM auth_resources r JOIN auth_sessions s ON s.session_id = ${sessionId}
     WHERE s.revoked_at IS NULL AND s.expires_at > ${now} AND r.kind = ${kind}
+      AND (r.kind = 'model' OR EXISTS (
+        SELECT 1 FROM projection_projects p WHERE p.project_id = r.resource_id AND p.deleted_at IS NULL
+      ))
+      AND (${threadId ?? null} IS NULL OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id = ${threadId ?? null}
+          AND t.project_id = r.resource_id AND t.deleted_at IS NULL
+      ))
       AND (r.owner_session_id = s.session_id OR (r.kind = 'model' AND r.public_model = 1)
         OR EXISTS (SELECT 1 FROM auth_resource_grants g
           WHERE g.resource_key = r.id AND g.session_id = s.session_id))
@@ -145,6 +153,9 @@ export const workspaceIds = Effect.fn("DeviceResources.workspaceIds")(function* 
   const rows = yield* accessibleResources(sessionId, "workspace");
   return new Set(rows.map((row) => row.id));
 });
+
+export const mayReadThread = (sessionId: string, threadId: string) =>
+  accessibleResources(sessionId, "workspace", threadId).pipe(Effect.map((rows) => rows.length > 0));
 
 export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(function* (
   sessionId: string,

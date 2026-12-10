@@ -296,7 +296,7 @@ import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAut
 import * as Schedule from "effect/Schedule";
 import * as DeviceShell from "./orchestration-v2/DeviceShell.ts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
-import { visibleProviders, workspaceIds, resourceDeviceSubject } from "./auth/DeviceResources.ts";
+import { mayReadThread, visibleProviders, resourceDeviceSubject } from "./auth/DeviceResources.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -2437,6 +2437,20 @@ export const layerWsRpc = (
           ),
         );
 
+      const checkThreadRead = (threadId: ThreadId) => {
+        if (!restricted) return Effect.void;
+        const denied = () =>
+          new OrchestrationV2GetThreadProjectionError({
+            threadId,
+            message: "Workspace access denied.",
+          });
+        return mayReadThread(currentSessionId, threadId).pipe(
+          Effect.mapError(denied),
+          Effect.filterOrFail((allowed) => allowed, denied),
+          Effect.asVoid,
+        );
+      };
+
       const loadServerConfig = Effect.fn("ws.loadServerConfig")(function* (options: {
         readonly usageLimitsCommand: boolean;
         readonly workspaceSnapshotsOnDemand: boolean;
@@ -2952,6 +2966,7 @@ export const layerWsRpc = (
           const canReadRecordSlice =
             fields !== undefined && !fields.includes("turnItems") && !fields.includes("messages");
           return Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(checkThreadRead(input.threadId)),
             Effect.andThen(
               (canReadRecordSlice
                 ? threadManagement
@@ -3009,6 +3024,7 @@ export const layerWsRpc = (
                 ),
               ),
             ),
+            Effect.tap(() => checkThreadRead(input.threadId)),
           );
         },
         [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
@@ -3193,26 +3209,13 @@ export const layerWsRpc = (
           restricted
             ? Stream.unwrap(
                 Effect.gen(function* () {
-                  const check = Effect.gen(function* () {
-                    const shell = yield* threadManagement.getThreadShell(input.threadId);
-                    const allowed = yield* workspaceIds(currentSessionId);
-                    if (!shell?.projectId || !allowed.has(shell.projectId))
-                      return yield* new OrchestrationV2GetThreadProjectionError({
-                        threadId: input.threadId,
-                        message: "Workspace access denied.",
-                      });
-                  }).pipe(
-                    Effect.mapError(
-                      () =>
-                        new OrchestrationV2GetThreadProjectionError({
-                          threadId: input.threadId,
-                          message: "Workspace access denied.",
-                        }),
-                    ),
-                  );
+                  const check = checkThreadRead(input.threadId);
                   yield* check;
                   const stream = yield* subscribeOrchestrationV2Thread(input);
-                  return stream.pipe(Stream.mapEffect((item) => check.pipe(Effect.as(item))));
+                  return stream.pipe(
+                    Stream.mapEffect((item) => check.pipe(Effect.as(item))),
+                    Stream.interruptWhen(Effect.repeat(check, Schedule.spaced("1 second"))),
+                  );
                 }),
               )
             : Stream.unwrap(

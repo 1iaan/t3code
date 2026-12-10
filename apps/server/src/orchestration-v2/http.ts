@@ -1,4 +1,4 @@
-import { resourceDeviceSubject } from "../auth/DeviceResources.ts";
+import { mayReadThread, resourceDeviceSubject } from "../auth/DeviceResources.ts";
 import * as DeviceShell from "./DeviceShell.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
@@ -6,6 +6,7 @@ import {
   EnvironmentHttpApi,
   OrchestrationV2ThreadBoundedSnapshot,
   type OrchestrationProjectShell,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as Digest from "effect/crypto/Digest";
@@ -80,6 +81,20 @@ export const layer = HttpApiBuilder.group(
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     const digest = yield* Digest.Digest;
+
+    const requireThreadRead = Effect.fn("http.orchestration.requireThreadRead")(function* (
+      threadId: ThreadId,
+    ) {
+      const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+      if (principal.subject !== resourceDeviceSubject) return;
+      const allowed = yield* mayReadThread(principal.sessionId, threadId).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.catch((cause) =>
+          failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
+        ),
+      );
+      if (!allowed) return yield* failEnvironmentNotFound("thread_not_found");
+    });
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -237,7 +252,7 @@ export const layer = HttpApiBuilder.group(
         "threadSnapshot",
         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadRead(args.params.threadId);
           const body = yield* loadThreadSnapshot(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",
@@ -262,7 +277,7 @@ export const layer = HttpApiBuilder.group(
         "threadTranscript",
         Effect.fn("environment.orchestration.threadTranscript")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadRead(args.params.threadId);
           return yield* threadManagement.getThreadTranscript(args.params.threadId).pipe(
             Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment),
             traceLocalHandlerWork,
@@ -287,7 +302,7 @@ export const layer = HttpApiBuilder.group(
         "threadBoundedSnapshot",
         Effect.fn("environment.orchestration.threadBoundedSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadRead(args.params.threadId);
           const deferWork = args.query.deferWork === "1";
           const compactTurnItems = args.query.compactTurnItems === "1";
           const dedupeBodies = args.query.dedupeBodies === "1";
@@ -344,7 +359,7 @@ export const layer = HttpApiBuilder.group(
         "threadHistoryPage",
         Effect.fn("environment.orchestration.threadHistoryPage")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadRead(args.params.threadId);
           const decoded = Result.try(() => decodeThreadHistoryCursor(args.query.cursor));
           if (Result.isFailure(decoded)) {
             const cause = decoded.failure;

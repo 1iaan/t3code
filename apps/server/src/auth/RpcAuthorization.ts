@@ -389,6 +389,7 @@ const resourceMethods = new Set<string>([
   WS_METHODS.serverGetConfig,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
   ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+  ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
 ]);
 
 export const layer = (

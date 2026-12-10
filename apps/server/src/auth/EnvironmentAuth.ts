@@ -1642,15 +1642,22 @@ export const make = Effect.gen(function* () {
   ) =>
     authenticateRequest(request).pipe(
       Effect.filterOrFail(
-        (session) =>
-          session.subject !== resourceDeviceSubject ||
-          [
-            "/api/projects",
-            "/api/orchestration/shell",
-            "/api/auth/resources",
-            "/api/auth/resources/change",
-            "/api/auth/websocket-ticket/rpc",
-          ].includes(Option.getOrNull(requestUrl(request))?.pathname ?? ""),
+        (session) => {
+          if (session.subject !== resourceDeviceSubject) return true;
+          const pathname = Option.getOrNull(requestUrl(request))?.pathname ?? "";
+          return (
+            [
+              "/api/projects",
+              "/api/orchestration/shell",
+              "/api/auth/resources",
+              "/api/auth/resources/change",
+              "/api/auth/websocket-ticket/rpc",
+            ].includes(pathname) ||
+            /^\/api\/orchestration\/threads\/[^/]+(?:\/(?:bounded|history|transcript))?$/.test(
+              pathname,
+            )
+          );
+        },
         () => new ServerAuthInvalidCredentialError({ diagnostic: "Resource access denied." }),
       ),
       Effect.withSpan("EnvironmentAuth.authenticateHttpRequest"),
