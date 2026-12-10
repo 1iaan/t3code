@@ -17,6 +17,7 @@ import {
   type AuthEnvironmentScope,
   type AuthGrantScope,
   type AuthPairingCredentialResult,
+  type AuthResourceSnapshot,
   type AdvertisedEndpoint,
   type EnvironmentId,
 } from "@t3tools/contracts";
@@ -58,6 +59,7 @@ import {
   type ServerClientSessionRecord,
   type ServerPairingLinkRecord,
 } from "~/environments/primary";
+import { useEnvironmentQuery } from "~/state/query";
 import { authEnvironment } from "~/state/auth";
 import { readEnvironmentScope } from "~/state/session";
 import { useManagedPolicy, usePrimaryManagedPolicy } from "~/state/managedPolicy";
@@ -496,6 +498,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
 });
 
 type ConnectedClientListRowProps = {
+  resources?: AuthResourceSnapshot["resources"] | undefined;
   clientSession: ServerClientSessionRecord;
   revokingClientSessionId: string | null;
   onRevokeSession: (sessionId: ServerClientSessionRecord["sessionId"]) => void;
@@ -504,6 +507,7 @@ type ConnectedClientListRowProps = {
 
 const ConnectedClientListRow = memo(function ConnectedClientListRow({
   clientSession,
+  resources,
   revokingClientSessionId,
   onRevokeSession,
   canRevoke,
@@ -560,6 +564,16 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
             ) : null}
             <AccessScopeSummary scopes={clientSession.scopes} label={gt`Client scopes`} />
           </p>
+          {resources ? (
+            <details className="text-xs">
+              <summary>
+                {gt`Resource access`} · {resources.length}
+              </summary>
+              {resources.map((r) => (
+                <div key={r.key}>{[r.instanceId, r.name].filter(Boolean).join(" / ")}</div>
+              ))}
+            </details>
+          ) : null}
         </div>
         <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
           {!clientSession.current ? (
@@ -611,6 +625,10 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   const [pairingScopes, setPairingScopes] = useState<ReadonlyArray<AuthGrantScope>>([
     ...AuthStandardClientScopes,
   ]);
+  const resources = useEnvironmentQuery(
+    dialogOpen ? authEnvironment.resources({ environmentId, input: null }) : null,
+  );
+  const [resourceKeys, setResourceKeys] = useState<number[]>([]);
   const selectedScopes = pairingScopes.filter((scope) => delegatableScopes.includes(scope));
   const terminalSelected = selectedScopes.includes(AuthTerminalOperateScope);
   const relayAdminSelected = selectedScopes.includes(AuthRelayConfigureScope);
@@ -621,6 +639,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     if (!open) {
       pairingDialogSessionRef.current += 1;
       setPairingLabel("");
+      setResourceKeys([]);
       setPairingScopes(
         AuthStandardClientScopes.filter((scope) => delegatableScopes.includes(scope)),
       );
@@ -639,7 +658,11 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     const trimmedLabel = pairingLabel.trim();
     const result = await createPairingCredential({
       environmentId,
-      input: { ...(trimmedLabel ? { label: trimmedLabel } : {}), scopes: selectedScopes },
+      input: {
+        resourceKeys,
+        ...(trimmedLabel ? { label: trimmedLabel } : {}),
+        scopes: selectedScopes,
+      },
     });
     if (result._tag === "Success") {
       onPairingLinkCreated(result.value);
@@ -829,6 +852,45 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                 </p>
               ) : null}
             </section>
+            <section className="grid gap-3">
+              <h3>
+                <T>Resource access</T>
+              </h3>
+              {resources.error ? <p role="alert">{resources.error}</p> : null}
+              {Array.from(new Set(resources.data?.resources.map((r) => r.instanceId))).map(
+                (instance) => (
+                  <fieldset key={instance} className="grid gap-1">
+                    <legend className="font-medium">{instance || gt`Workspaces`}</legend>
+                    {resources.data?.resources
+                      .filter((r) => r.instanceId === instance)
+                      .map((resource) => (
+                        <label key={resource.key} className="flex items-center gap-2">
+                          <Checkbox
+                            checked={resource.publicModel || resourceKeys.includes(resource.key)}
+                            disabled={resource.publicModel || isCreatingPairingLink}
+                            onCheckedChange={(checked) =>
+                              setResourceKeys((keys) =>
+                                checked
+                                  ? [...keys, resource.key]
+                                  : keys.filter((k) => k !== resource.key),
+                              )
+                            }
+                          />
+                          {resource.name}{" "}
+                          {resource.publicModel ? gt`Available to all paired devices` : null}
+                        </label>
+                      ))}
+                  </fieldset>
+                ),
+              )}
+              <p className="text-xs">
+                {gt`Selected resources`} ·{" "}
+                {resources.data?.resources
+                  .filter((r) => resourceKeys.includes(r.key))
+                  .map((r) => [r.instanceId, r.name].filter(Boolean).join(" / "))
+                  .join(", ") || gt`None`}
+              </p>
+            </section>
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button
@@ -852,6 +914,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
 });
 
 type PairingClientsListProps = {
+  resources?: AuthResourceSnapshot["resources"] | undefined;
   servedByEnvironment: boolean;
   endpointUrl: string | null | undefined;
   endpoints: ReadonlyArray<AdvertisedEndpoint>;
@@ -869,6 +932,7 @@ type PairingClientsListProps = {
 };
 
 export const PairingClientsList = memo(function PairingClientsList({
+  resources,
   servedByEnvironment,
   endpointUrl,
   endpoints,
@@ -906,6 +970,12 @@ export const PairingClientsList = memo(function PairingClientsList({
         <ConnectedClientListRow
           key={clientSession.sessionId}
           clientSession={clientSession}
+          resources={resources?.filter(
+            (r) =>
+              r.owner === clientSession.sessionId ||
+              r.grants.includes(clientSession.sessionId) ||
+              r.publicModel,
+          )}
           revokingClientSessionId={revokingClientSessionId}
           onRevokeSession={onRevokeClientSession}
           canRevoke={canRevoke}

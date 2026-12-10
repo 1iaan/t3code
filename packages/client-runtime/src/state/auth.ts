@@ -1,5 +1,6 @@
 import type {
   AuthAccessSnapshot,
+  AuthResourceChange,
   AuthApproveConnectDeviceInput,
   AuthRevokeConnectDeviceInput,
   AuthAccessStreamEvent,
@@ -17,7 +18,11 @@ import { Atom } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { subscribe } from "../rpc/client.ts";
 import { executeConnectedEnvironmentHttpRequest } from "./environmentHttpAuth.ts";
-import { createEnvironmentCommand, createEnvironmentSubscriptionAtomFamily } from "./runtime.ts";
+import {
+  createEnvironmentCommand,
+  createEnvironmentQueryAtomFamily,
+  createEnvironmentSubscriptionAtomFamily,
+} from "./runtime.ts";
 
 const ACCESS_REQUEST_TIMEOUT_MS = 8_000;
 
@@ -90,6 +95,32 @@ export function createAuthEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
 ) {
   return {
+    resources: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:device-resource-sharing",
+      staleTimeMs: 0,
+      idleTtlMs: 0,
+      refreshIntervalMs: 5_000,
+      execute: (_input: null) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "GET",
+          url: (urls) => urls.resourceSharing(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) => client.resourceSharing({ headers }),
+        }),
+    }),
+    changeResource: createEnvironmentCommand(runtime, {
+      label: "environment-data:change-resource-sharing",
+      execute: (input: AuthResourceChange) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.changeResourceSharing(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) =>
+            client.changeResourceSharing({ headers, payload: input }),
+        }),
+    }),
     createPairingCredential: createEnvironmentCommand(runtime, {
       label: "environment-data:server:auth-create-pairing-credential",
       execute: (input: AuthCreatePairingCredentialInput) =>

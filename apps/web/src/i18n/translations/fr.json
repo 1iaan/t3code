@@ -23328,5 +23328,20 @@
   "ca834f7ebabb9f37": [["label"], " : ", ["used"], " % utilisé sur ", ["accounts"], " comptes"],
   "39b83a62239554fc": "Réinitialiser le sens des barres de limite d’utilisation à la valeur par défaut",
   "1d28859f957f9a4b": "Utilisé",
-  "4817dcff4ca87b3a": [["elapsed"], " % utilisé à ce stade"]
+  "4817dcff4ca87b3a": [["elapsed"], " % utilisé à ce stade"],
+  "327681699b706e04": "Workspaces",
+  "ef28526b93291d94": "Available to all paired devices",
+  "7c41965c1e0aa6c7": "Selected resources",
+  "53afc982bce3d801": "Resource access",
+  "aa0a2155d7f3ffbe": "Resource",
+  "aefba805132de9ee": "Administrator",
+  "8681b4ee5b09b8a3": "No shared resources",
+  "0c433dc82064b54c": "Resource sharing",
+  "db1fac633a1824c8": "Workspaces",
+  "6af3b30604820829": "Models",
+  "f39440149ba20e65": "Creator",
+  "c1ec212562edb4cf": "Available to all paired devices",
+  "319afe4e559dc103": "Could not update sharing.",
+  "88d0594c31c56994": "Resource sharing",
+  "0bd894c44dba3b6a": "Resource sharing"
 }
