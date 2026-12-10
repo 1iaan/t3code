@@ -297,7 +297,12 @@ import * as Schedule from "effect/Schedule";
 import * as DeviceShell from "./orchestration-v2/DeviceShell.ts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import * as DeviceExecution from "./auth/DeviceExecution.ts";
-import { mayReadThread, visibleProviders, resourceDeviceSubject } from "./auth/DeviceResources.ts";
+import {
+  mayReadThread,
+  mayReadWorkspaceRoot,
+  visibleProviders,
+  resourceDeviceSubject,
+} from "./auth/DeviceResources.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -4185,16 +4190,30 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.projectsReadFile]: (input) =>
-          workspaceFileSystem.readFile(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectReadFileError({
-                  ...input,
-                  ...projectFileFailureContext(cause),
-                  cause,
-                }),
-            ),
-          ),
+          restricted
+            ? Effect.gen(function* () {
+                const denied = () =>
+                  new ProjectReadFileError({ ...input, failure: "workspace_path_outside_root" });
+                const allowed = mayReadWorkspaceRoot(currentSessionId, input.cwd).pipe(
+                  Effect.orElseSucceed(() => false),
+                );
+                if (!(yield* allowed)) return yield* denied();
+                const file = yield* workspaceFileSystem
+                  .readFile(input, "workspace")
+                  .pipe(Effect.mapError(denied));
+                if (!(yield* allowed)) return yield* denied();
+                return file;
+              })
+            : workspaceFileSystem.readFile(input).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProjectReadFileError({
+                      ...input,
+                      ...projectFileFailureContext(cause),
+                      cause,
+                    }),
+                ),
+              ),
         [WS_METHODS.projectsWriteFile]: (input) =>
           workspaceFileSystem.writeFile(input).pipe(
             Effect.mapError(

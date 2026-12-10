@@ -32,7 +32,7 @@ type ExecutionTarget = {
   readonly modelSelection: Pick<ModelSelection, "instanceId" | "model">;
 };
 
-export const hasGrants = Effect.fn("DeviceExecution.hasGrants")(function* (input: ExecutionTarget) {
+const hasGrants = Effect.fn("DeviceExecution.hasGrants")(function* (input: ExecutionTarget) {
   const sql = yield* SqlClient.SqlClient;
   const now = DateTime.formatIso(yield* DateTime.now);
   const rows = yield* sql<{ count: number }>`

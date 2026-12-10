@@ -360,6 +360,35 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }),
     );
 
+    it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() !== "linux")(
+      "confines paired file reads to the authorized workspace",
+      () =>
+        Effect.gen(function* () {
+          const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const other = yield* makeTempDir;
+          const privatePath = path.join(other, "private.txt");
+          yield* fs.writeFileString(privatePath, "private");
+          yield* fs.writeFileString(path.join(cwd, "allowed.txt"), "allowed");
+          yield* fs.symlink(privatePath, path.join(cwd, "linked.txt"));
+          const result = yield* workspace.readFile(
+            { cwd, relativePath: "allowed.txt" },
+            "workspace",
+          );
+          expect(result.contents).toBe("allowed");
+          const escaped = yield* workspace
+            .readFile({ cwd, relativePath: "linked.txt" }, "workspace")
+            .pipe(Effect.flip);
+          expect(escaped._tag).toBe("WorkspaceFilePathEscapeError");
+          const absolute = yield* workspace
+            .readFile({ cwd, relativePath: privatePath }, "workspace")
+            .pipe(Effect.flip);
+          expect(absolute._tag).toBe("WorkspacePathOutsideRootError");
+        }),
+    );
+
     it.effect("drops a multibyte character split by the read limit", () =>
       Effect.gen(function* () {
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;

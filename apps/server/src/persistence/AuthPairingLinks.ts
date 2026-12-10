@@ -190,7 +190,11 @@ function toPersistenceSqlOrDecodeError(
 }
 
 /** @public */
-export const make = Effect.gen(function* () {
+export const encodeResourceKeys = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Array(Schema.Number)),
+);
+
+const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const createPairingLinkRow = SqlSchema.void({
@@ -539,7 +543,7 @@ export const make = Effect.gen(function* () {
           yield* createPairingLinkRow(input);
           if (input.resourceKeys?.length) {
             yield* sql`INSERT INTO auth_pairing_resources (pairing_link_id, resource_key)
-          SELECT ${input.id}, value FROM json_each(${JSON.stringify(input.resourceKeys)})`;
+          SELECT ${input.id}, value FROM json_each(${encodeResourceKeys(input.resourceKeys)})`;
           }
         }),
       )

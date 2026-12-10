@@ -129,6 +129,7 @@ export class WorkspaceFileSystem extends Context.Service<
 
     readonly readFile: (
       input: ProjectReadFileInput,
+      boundary?: "workspace",
     ) => Effect.Effect<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
@@ -268,6 +269,7 @@ export const make = Effect.gen(function* () {
    */
   const resolveReadTarget = Effect.fn("WorkspaceFileSystem.resolveReadTarget")(function* (
     input: ProjectReadFileInput,
+    boundary?: "workspace",
   ) {
     const requestedPath = input.relativePath;
     const hostPath =
@@ -284,6 +286,12 @@ export const make = Effect.gen(function* () {
       });
     }
     if (path.isAbsolute(hostPath)) {
+      if (boundary === "workspace") {
+        return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+        });
+      }
       // Native realpath hands Windows a `\\?\` path as written, `..` included,
       // so a network path must be the resolved one the check above approved.
       // Others keep POSIX `link/..` semantics, which resolving first would change.
@@ -378,7 +386,7 @@ export const make = Effect.gen(function* () {
     });
     // A link out of the workspace reads like an absolute path would; writes still refuse it.
     const outsideRoot = !isInsideRealRoot(realWorkspaceRoot, resolved.realTargetPath);
-    if (outsideRoot && isNetworkPath(resolved.realTargetPath)) {
+    if (outsideRoot && (boundary === "workspace" || isNetworkPath(resolved.realTargetPath))) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
@@ -395,8 +403,16 @@ export const make = Effect.gen(function* () {
 
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
-  )(function* (input) {
-    const target = yield* resolveReadTarget(input);
+  )(function* (input, boundary) {
+    const confined = boundary === "workspace";
+    const outside = () =>
+      new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    // The file descriptor gives Linux a stable reference after the path lookup.
+    if (confined && (yield* HostProcess.Platform) !== "linux") return yield* outside();
+    const target = yield* resolveReadTarget(input, boundary);
     const absentResult = {
       relativePath: target.relativePath,
       contents: "",
@@ -419,7 +435,9 @@ export const make = Effect.gen(function* () {
         try: () =>
           NodeFSP.open(
             realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+            NodeFS.constants.O_RDONLY |
+              (NodeFS.constants.O_NONBLOCK ?? 0) |
+              (confined ? NodeFS.constants.O_NOFOLLOW : 0),
           ),
         catch: (cause) =>
           new WorkspaceFileSystemOperationError({
@@ -458,6 +476,24 @@ export const make = Effect.gen(function* () {
               relativePath: input.relativePath,
               resolvedPath: realTargetPath,
             });
+          }
+
+          if (confined) {
+            const [root, opened] = yield* Effect.tryPromise({
+              try: () =>
+                Promise.all([
+                  realpathWithFallback(path.resolve(input.cwd)),
+                  NodeFSP.readlink(`/proc/self/fd/${handle.fd}`),
+                ]),
+              catch: outside,
+            });
+            if (
+              stat.nlink !== 1 ||
+              !isInsideRealRoot(root, opened) ||
+              (yield* isServerInternalPath(opened))
+            ) {
+              return yield* outside();
+            }
           }
 
           const bytesToRead = Math.min(stat.size, PROJECT_READ_FILE_MAX_BYTES);

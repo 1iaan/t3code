@@ -236,6 +236,15 @@ export const layer = HttpApiBuilder.group(
           if (principal.subject === resourceDeviceSubject)
             return yield* DeviceShell.snapshot(principal.sessionId).pipe(
               Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.provideService(
+                ThreadManagementService.ThreadManagementService,
+                threadManagement,
+              ),
+              Effect.provideService(
+                OrchestrationEventStore.OrchestrationEventStore,
+                applicationEvents,
+              ),
+              Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
               Effect.catch((cause) =>
                 failEnvironmentInternal("orchestration_snapshot_failed", cause),
               ),

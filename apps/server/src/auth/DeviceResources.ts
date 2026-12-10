@@ -132,7 +132,7 @@ export const change = Effect.fn("DeviceResources.change")(function* (
 const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(function* (
   sessionId: string,
   kind: "workspace" | "model",
-  threadId?: string,
+  filter?: { readonly threadId?: string; readonly workspaceRoot?: string },
 ) {
   const sql = yield* SqlClient.SqlClient;
   const now = DateTime.formatIso(yield* DateTime.now);
@@ -142,9 +142,10 @@ const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(fun
     WHERE s.revoked_at IS NULL AND s.expires_at > ${now} AND r.kind = ${kind}
       AND (r.kind = 'model' OR EXISTS (
         SELECT 1 FROM projection_projects p WHERE p.project_id = r.resource_id AND p.deleted_at IS NULL
+          AND (${filter?.workspaceRoot ?? null} IS NULL OR p.workspace_root = ${filter?.workspaceRoot ?? null})
       ))
-      AND (${threadId ?? null} IS NULL OR EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id = ${threadId ?? null}
+      AND (${filter?.threadId ?? null} IS NULL OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id = ${filter?.threadId ?? null}
           AND t.project_id = r.resource_id AND t.deleted_at IS NULL
       ))
       AND (r.owner_session_id = s.session_id OR (r.kind = 'model' AND r.public_model = 1)
@@ -161,7 +162,14 @@ export const workspaceIds = Effect.fn("DeviceResources.workspaceIds")(function* 
 });
 
 export const mayReadThread = (sessionId: string, threadId: string) =>
-  accessibleResources(sessionId, "workspace", threadId).pipe(Effect.map((rows) => rows.length > 0));
+  accessibleResources(sessionId, "workspace", { threadId }).pipe(
+    Effect.map((rows) => rows.length > 0),
+  );
+
+export const mayReadWorkspaceRoot = (sessionId: string, workspaceRoot: string) =>
+  accessibleResources(sessionId, "workspace", { workspaceRoot }).pipe(
+    Effect.map((rows) => rows.length > 0),
+  );
 
 export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(function* (
   sessionId: string,

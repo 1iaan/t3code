@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts";
 import { resourceDeviceSubject, workspaceIds } from "../auth/DeviceResources.ts";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import {
@@ -40,6 +41,7 @@ export const layer = HttpApiBuilder.group(
   "projects",
   Effect.fnUntraced(function* (handlers) {
     const projects = yield* ProjectService.ProjectService;
+    const sql = yield* SqlClient.SqlClient;
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
     const projectClones = yield* ProjectCloneTracker.ProjectCloneTracker;
 
@@ -54,6 +56,7 @@ export const layer = HttpApiBuilder.group(
               Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),
             );
             const allowed = yield* workspaceIds(principal.sessionId).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
               Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),
             );
             return { ...snapshot, projects: snapshot.projects.filter((p) => allowed.has(p.id)) };
