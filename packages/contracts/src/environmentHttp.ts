@@ -27,6 +27,8 @@ import {
   AuthBrowserSessionRequest,
   AuthBrowserSessionResult,
   AuthCreatePairingCredentialInput,
+  AuthResourceSnapshot,
+  AuthResourceChange,
   AuthMcpApprovalDecisionRequest,
   AuthMcpApprovalDetails,
   AuthMcpApprovalError,
@@ -144,6 +146,7 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "speech_unavailable",
   "speech_busy",
   "session_key_required",
+  "invalid_resource_selection",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;
 
@@ -660,6 +663,21 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       params: AuthWebSocketTicketParams,
       success: AuthWebSocketTicketResult,
       error: [EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("resourceSharing", "/api/auth/resources", {
+      headers: OptionalBearerHeaders,
+      success: AuthResourceSnapshot,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("changeResourceSharing", "/api/auth/resources/change", {
+      headers: OptionalBearerHeaders,
+      payload: AuthResourceChange,
+      success: Schema.Boolean,
+      error: [EnvironmentHttpForbiddenError, EnvironmentInternalError],
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

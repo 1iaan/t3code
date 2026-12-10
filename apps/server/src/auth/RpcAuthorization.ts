@@ -381,11 +381,23 @@ const requiredScopesForRpcCall = (
  * RPC, that is when the stream completes. Every RPC passes through here, so it
  * is the one place to observe requests without wrapping each handler.
  */
+const resourceMethods = new Set<string>([
+  WS_METHODS.serverProbe,
+  WS_METHODS.projectsCreateNew,
+  WS_METHODS.subscribeServerConfig,
+  WS_METHODS.serverGetConfig,
+  ORCHESTRATION_V2_WS_METHODS.subscribeShell,
+  ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+]);
+
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
+  resourceDevice = false,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
+    if (resourceDevice && !resourceMethods.has(rpc._tag))
+      return Effect.fail(rpcAuthorizationError(AuthOrchestrationReadScope));
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));

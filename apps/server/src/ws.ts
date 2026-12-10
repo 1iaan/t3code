@@ -293,6 +293,10 @@ import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
+import * as Schedule from "effect/Schedule";
+import * as DeviceShell from "./orchestration-v2/DeviceShell.ts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { workspaceIds, resourceDeviceSubject } from "./auth/DeviceResources.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -2022,6 +2026,7 @@ export const layerWsRpc = (
   Layer.effectContext(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const restricted = currentSession.subject === resourceDeviceSubject;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const intakeContext = yield* Effect.context<
@@ -2441,6 +2446,25 @@ export const layerWsRpc = (
         readonly catalogDigests?: boolean;
         readonly directEndpoints?: Effect.Effect<ReadonlyArray<ServerDirectEndpoint>>;
       }) {
+        if (restricted)
+          return {
+            environment: yield* serverEnvironment.getDescriptor,
+            auth: yield* serverAuth.getDescriptor(),
+            cwd: "/",
+            keybindingsConfigPath: "/",
+            keybindings: [],
+            issues: [],
+            providers: [],
+            availableEditors: [],
+            observability: {
+              logsDirectoryPath: "/",
+              localTracingEnabled: false,
+              otlpMetricsEnabled: false,
+              otlpTracesEnabled: false,
+              otlpLogsEnabled: false,
+            },
+            settings: DEFAULT_SERVER_SETTINGS,
+          };
         const {
           keybindingsConfig,
           currentProviders,
@@ -3140,14 +3164,53 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
-          Stream.unwrap(subscribeOrchestrationV2Shell(input)),
+          restricted
+            ? Stream.fromEffectSchedule(
+                DeviceShell.snapshot(currentSessionId).pipe(
+                  Effect.map((snapshot) => ({ kind: "snapshot" as const, snapshot })),
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestrationV2GetShellSnapshotError({
+                        message: "Workspace snapshot unavailable.",
+                        cause,
+                      }),
+                  ),
+                ),
+                Schedule.spaced("2 seconds"),
+              ).pipe(Stream.changesWith(sameJsonValue))
+            : Stream.unwrap(subscribeOrchestrationV2Shell(input)),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
-          Stream.unwrap(
-            Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-              Effect.andThen(threadViewers.view(input.threadId)),
-              Effect.andThen(subscribeOrchestrationV2Thread(input)),
-            ),
-          ),
+          restricted
+            ? Stream.unwrap(
+                Effect.gen(function* () {
+                  const check = Effect.gen(function* () {
+                    const shell = yield* threadManagement.getThreadShell(input.threadId);
+                    const allowed = yield* workspaceIds(currentSessionId);
+                    if (!shell?.projectId || !allowed.has(shell.projectId))
+                      return yield* new OrchestrationV2GetThreadProjectionError({
+                        threadId: input.threadId,
+                        message: "Workspace access denied.",
+                      });
+                  }).pipe(
+                    Effect.mapError(
+                      () =>
+                        new OrchestrationV2GetThreadProjectionError({
+                          threadId: input.threadId,
+                          message: "Workspace access denied.",
+                        }),
+                    ),
+                  );
+                  yield* check;
+                  const stream = yield* subscribeOrchestrationV2Thread(input);
+                  return stream.pipe(Stream.mapEffect((item) => check.pipe(Effect.as(item))));
+                }),
+              )
+            : Stream.unwrap(
+                Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+                  Effect.andThen(threadViewers.view(input.threadId)),
+                  Effect.andThen(subscribeOrchestrationV2Thread(input)),
+                ),
+              ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -3916,13 +3979,17 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.projectsCreateNew]: (input) =>
-          managedFolders
-            .createNamedProject(input)
-            .pipe(
-              Effect.mapError(
-                (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
-              ),
+          managedFolders.createNamedProject(restricted ? { name: input.name } : input).pipe(
+            Effect.tap((project) =>
+              restricted
+                ? sql`UPDATE auth_resources SET owner_session_id = ${currentSessionId}
+                WHERE kind = 'workspace' AND resource_id = ${project.projectId} AND owner_session_id IS NULL`
+                : Effect.void,
             ),
+            Effect.mapError(
+              (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
+            ),
+          ),
         [WS_METHODS.threadsMoveWorkspace]: (input) =>
           threadWorkspace
             .moveWorkspace(input)
@@ -4420,6 +4487,17 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeServerConfig]: (input) =>
           Stream.unwrap(
             Effect.gen(function* () {
+              if (restricted) {
+                const config = yield* loadServerConfig({
+                  usageLimitsCommand: false,
+                  workspaceSnapshotsOnDemand: false,
+                  deferOpenDiscovery: true,
+                });
+                return Stream.concat(
+                  Stream.make({ version: 1 as const, type: "snapshot" as const, config }),
+                  Stream.never,
+                );
+              }
               const omitKeybindings = input.omitKeybindings === true;
               const keybindingsOverridesOnly =
                 !omitKeybindings &&
@@ -4791,21 +4869,25 @@ export const layer = Layer.unwrap(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol, { ackWindow })),
             Effect.provide(
               Layer.merge(
-                RpcAuthorization.layer(session.scopes, (method, payload) => {
-                  // Anonymous product signal: the feature and its enum variant,
-                  // credited to the connecting client's surface only.
-                  const usage = featureUsage(method, payload);
-                  return usage === undefined
-                    ? Effect.void
-                    : analytics
-                        .record("feature.used", {
-                          ...usage,
-                          ...(clientAnalyticsProps.surface === undefined
-                            ? {}
-                            : { surface: clientAnalyticsProps.surface }),
-                        })
-                        .pipe(Effect.ignore);
-                }),
+                RpcAuthorization.layer(
+                  session.scopes,
+                  (method, payload) => {
+                    // Anonymous product signal: the feature and its enum variant,
+                    // credited to the connecting client's surface only.
+                    const usage = featureUsage(method, payload);
+                    return usage === undefined
+                      ? Effect.void
+                      : analytics
+                          .record("feature.used", {
+                            ...usage,
+                            ...(clientAnalyticsProps.surface === undefined
+                              ? {}
+                              : { surface: clientAnalyticsProps.surface }),
+                          })
+                          .pipe(Effect.ignore);
+                  },
+                  session.subject === resourceDeviceSubject,
+                ),
                 rpcInstrumentationLayer,
               ),
             ),

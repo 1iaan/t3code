@@ -38,6 +38,8 @@ import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import * as Resources from "./DeviceResources.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
@@ -505,11 +507,59 @@ export const layer = HttpApiBuilder.group(
         ),
       )
       .handle(
+        "resourceSharing",
+        Effect.fn("environment.auth.resourceSharing")(
+          function* () {
+            const principal = yield* EnvironmentAuthenticatedPrincipal;
+            if (Resources.isAdministrator(principal)) {
+              const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+              if (Option.isSome(registry)) {
+                yield* Resources.registerCatalog(yield* registry.value.getProviders);
+              }
+            }
+            return yield* Resources.read(principal);
+          },
+          Effect.catchTags({
+            SqlError: (error) => failEnvironmentInternal("internal_error", error),
+          }),
+        ),
+      )
+      .handle(
+        "changeResourceSharing",
+        Effect.fn("environment.auth.changeResourceSharing")(
+          function* (args) {
+            const principal = yield* EnvironmentAuthenticatedPrincipal;
+            if (!(yield* Resources.change(principal, args.payload))) {
+              return yield* new EnvironmentHttpForbiddenError({
+                message: "Resource sharing denied.",
+              });
+            }
+            return true;
+          },
+          Effect.catchTags({
+            SqlError: (error) => failEnvironmentInternal("internal_error", error),
+          }),
+        ),
+      )
+      .handle(
         "pairingCredential",
         Effect.fn("environment.auth.pairingCredential")(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.identifier);
             const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
+            if (args.payload.purpose !== "peer-link" && args.payload.resourceKeys !== undefined) {
+              if (!Resources.isAdministrator(session)) {
+                return yield* new EnvironmentHttpForbiddenError({
+                  message: "Resource pairing requires the administrator.",
+                });
+              }
+              if (
+                args.payload.access ||
+                new Set(args.payload.resourceKeys).size !== args.payload.resourceKeys.length
+              ) {
+                return yield* failEnvironmentInvalidRequest("invalid_resource_selection");
+              }
+            }
             const delegatedScopes = args.payload.access
               ? mcpClientScopes(args.payload.access)
               : (args.payload.scopes ?? AuthStandardClientScopes);

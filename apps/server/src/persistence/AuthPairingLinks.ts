@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
-import { AuthClientMetadata, AuthEnvironmentScopes } from "@t3tools/contracts";
+import { AuthClientMetadata, AuthEnvironmentScopes, AuthResourceKeys } from "@t3tools/contracts";
 
 import {
   type AuthPairingLinkRepositoryError,
@@ -26,6 +26,7 @@ export const PEER_LINK_PAIRING_SUBJECT_PREFIX = `${MCP_APPROVAL_SUBJECT_PREFIX}p
 const SqliteFlag = Schema.Literals([0, 1]);
 
 export const AuthPairingLinkRecord = Schema.Struct({
+  resourceScoped: Schema.optionalKey(SqliteFlag),
   id: Schema.String,
   credential: Schema.String,
   method: Schema.Literals(["desktop-bootstrap", "one-time-token"]),
@@ -45,6 +46,7 @@ export const AuthPairingLinkRecord = Schema.Struct({
 export type AuthPairingLinkRecord = typeof AuthPairingLinkRecord.Type;
 
 export const CreateAuthPairingLinkInput = Schema.Struct({
+  resourceKeys: Schema.optionalKey(AuthResourceKeys),
   id: Schema.String,
   credential: Schema.String,
   method: Schema.Literals(["desktop-bootstrap", "one-time-token"]),
@@ -59,6 +61,7 @@ export const CreateAuthPairingLinkInput = Schema.Struct({
 export type CreateAuthPairingLinkInput = typeof CreateAuthPairingLinkInput.Type;
 
 export const ConsumeAuthPairingLinkInput = Schema.Struct({
+  forSession: Schema.optionalKey(Schema.Boolean),
   credential: Schema.String,
   proofKeyThumbprint: Schema.NullOr(Schema.String),
   requestedScopes: Schema.optionalKey(AuthEnvironmentScopes),
@@ -117,6 +120,7 @@ export const RecordConnectRequestClientInput = Schema.Struct({
 export type RecordConnectRequestClientInput = typeof RecordConnectRequestClientInput.Type;
 
 const AuthPairingLinkRawDbRow = Schema.Struct({
+  resourceScoped: Schema.optionalKey(Schema.Unknown),
   id: Schema.String,
   credential: Schema.Unknown,
   method: Schema.Unknown,
@@ -194,6 +198,7 @@ export const make = Effect.gen(function* () {
     execute: (input) =>
       sql`
         INSERT INTO auth_pairing_links (
+          resource_scoped,
           id,
           credential,
           method,
@@ -208,6 +213,7 @@ export const make = Effect.gen(function* () {
           revoked_at
         )
         VALUES (
+          ${input.resourceKeys === undefined ? 0 : 1},
           ${input.id},
           ${input.credential},
           ${input.method},
@@ -234,12 +240,14 @@ export const make = Effect.gen(function* () {
       requiredScopes,
       allowedSubject,
       consumedAt,
+      forSession,
       now,
     }) =>
       sql`
         UPDATE auth_pairing_links
-        SET consumed_at = ${consumedAt}
+        SET consumed_at = CASE WHEN resource_scoped = 0 THEN ${consumedAt} ELSE NULL END
         WHERE credential = ${credential}
+          AND (resource_scoped = 0 OR ${forSession ? 1 : 0} = 1)
           AND revoked_at IS NULL
           AND consumed_at IS NULL
           AND expires_at > ${now}
@@ -270,6 +278,7 @@ export const make = Effect.gen(function* () {
             )
           )
         RETURNING
+          resource_scoped AS "resourceScoped",
           id AS "id",
           credential AS "credential",
           method AS "method",
@@ -524,15 +533,25 @@ export const make = Effect.gen(function* () {
     );
 
   const create: AuthPairingLinkRepository["Service"]["create"] = (input) =>
-    createPairingLinkRow(input).pipe(
-      Effect.mapError(
-        toPersistenceSqlOrDecodeError(
-          "AuthPairingLinkRepository.create:query",
-          "AuthPairingLinkRepository.create:encodeRequest",
-          { pairingLinkId: input.id },
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* createPairingLinkRow(input);
+          if (input.resourceKeys?.length) {
+            yield* sql`INSERT INTO auth_pairing_resources (pairing_link_id, resource_key)
+          SELECT ${input.id}, value FROM json_each(${JSON.stringify(input.resourceKeys)})`;
+          }
+        }),
+      )
+      .pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "AuthPairingLinkRepository.create:query",
+            "AuthPairingLinkRepository.create:encodeRequest",
+            { pairingLinkId: input.id },
+          ),
         ),
-      ),
-    );
+      );
 
   const consumeAvailable: AuthPairingLinkRepository["Service"]["consumeAvailable"] = (input) =>
     consumeAvailablePairingLinkRow(input).pipe(

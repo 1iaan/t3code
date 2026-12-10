@@ -13,6 +13,7 @@ import {
   type AuthCreatePairingCredentialInput,
   type AuthEnvironmentScope,
   type AuthPairingLink,
+  type AuthResourceKeys,
   type AuthPairingCredentialResult,
   type AuthSessionId,
   type AuthSessionState,
@@ -29,6 +30,8 @@ import {
 } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
+import { resourceDeviceSubject } from "./DeviceResources.ts";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -550,6 +553,7 @@ export class EnvironmentAuth extends Context.Service<
       ServerAuthInvalidCredentialError | ServerAuthInternalError
     >;
     readonly createPairingLink: (input?: {
+      readonly resourceKeys?: AuthResourceKeys;
       readonly ttl?: Duration.Duration;
       readonly label?: string;
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
@@ -860,6 +864,9 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const devAuth = resolveReusableDevAuth(config);
+  const resourcePairing = yield* Config.Boolean("T3CODE_DEVICE_RESOURCE_ACL").pipe(
+    Config.withDefault(false),
+  );
 
   const authenticateToken = (
     token: string,
@@ -1045,7 +1052,7 @@ export const make = Effect.gen(function* () {
             Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
           );
     const grant = yield* bootstrapCredentials
-      .consume(credential)
+      .consume(credential, { forSession: true })
       .pipe(Effect.mapError(toBootstrapExchangeError));
     const session = yield* issueUnlessOthersRevokedSince(
       revocationsAtStart,
@@ -1053,6 +1060,9 @@ export const make = Effect.gen(function* () {
         .issue({
           method: "browser-session-cookie",
           subject: grant.subject,
+          ...(grant.resourcePairingLinkId
+            ? { resourcePairingLinkId: grant.resourcePairingLinkId }
+            : {}),
           scopes: grant.scopes,
           ...(previousSession?.method === "browser-session-cookie"
             ? { replaceSessionId: previousSession.sessionId }
@@ -1077,13 +1087,14 @@ export const make = Effect.gen(function* () {
 
   type ResolvedBootstrapGrant = Pick<
     PairingGrantStore.BootstrapGrant,
-    "scopes" | "subject" | "label"
+    "scopes" | "subject" | "label" | "resourcePairingLinkId"
   > & {
     readonly method: PairingGrantStore.BootstrapGrant["method"] | "reusable-dev-token";
   };
   const resolveBootstrapGrant = (
     credential: string,
     input?: {
+      readonly forSession?: boolean;
       readonly proofKeyThumbprint?: string;
       readonly requestedScopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly requiredScopes?: ReadonlyArray<AuthEnvironmentScope>;
@@ -1177,6 +1188,7 @@ export const make = Effect.gen(function* () {
       const exchangeSince = (revocationsAtStart: number) =>
         resolveBootstrapGrant(credential, {
           ...input,
+          forSession: true,
           requestMetadata,
           ...(requestedScopes !== undefined ? { requestedScopes } : {}),
         }).pipe(
@@ -1203,11 +1215,14 @@ export const make = Effect.gen(function* () {
               const renewable =
                 input?.proofKeyThumbprint !== undefined &&
                 grant.method === "one-time-token" &&
-                grant.subject === PAIRING_LINK_SUBJECT;
+                (grant.subject === PAIRING_LINK_SUBJECT || grant.subject === resourceDeviceSubject);
               const issue = sessions
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
                   subject: grant.subject,
+                  ...(grant.resourcePairingLinkId
+                    ? { resourcePairingLinkId: grant.resourcePairingLinkId }
+                    : {}),
                   scopes: grantedScopes,
                   ...(input?.proofKeyThumbprint
                     ? {
@@ -1254,6 +1269,7 @@ export const make = Effect.gen(function* () {
     function* (input: Parameters<EnvironmentAuth["Service"]["createPairingLink"]>[0]) {
       const createdAt = yield* DateTime.now;
       const issued = yield* bootstrapCredentials.issueOneTimeToken({
+        ...(input?.resourceKeys ? { resourceKeys: input.resourceKeys } : {}),
         scopes: input?.scopes ?? AuthStandardClientScopes,
         subject: input?.subject ?? "one-time-token",
         ...(input?.ttl ? { ttl: input.ttl } : {}),
@@ -1463,6 +1479,11 @@ export const make = Effect.gen(function* () {
     proofKeyThumbprint,
   ) =>
     createPairingLink({
+      ...(input?.purpose !== "peer-link" &&
+      !input?.access &&
+      (resourcePairing || input?.resourceKeys)
+        ? { resourceKeys: input?.resourceKeys ?? [] }
+        : {}),
       ...(proofKeyThumbprint ? { proofKeyThumbprint } : {}),
       scopes: input?.access
         ? mcpClientScopes(input.access)
@@ -1470,7 +1491,11 @@ export const make = Effect.gen(function* () {
       subject:
         input?.purpose === "peer-link" && input.access
           ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${input.access}`
-          : "one-time-token",
+          : input?.purpose !== "peer-link" &&
+              !input?.access &&
+              (resourcePairing || input?.resourceKeys)
+            ? resourceDeviceSubject
+            : "one-time-token",
       ...(input?.label ? { label: input.label } : {}),
       ...(input?.access && input.purpose !== "peer-link" ? { mcpApproval: input.access } : {}),
     }).pipe(
@@ -1615,7 +1640,21 @@ export const make = Effect.gen(function* () {
   const authenticateHttpRequest: EnvironmentAuth["Service"]["authenticateHttpRequest"] = (
     request,
   ) =>
-    authenticateRequest(request).pipe(Effect.withSpan("EnvironmentAuth.authenticateHttpRequest"));
+    authenticateRequest(request).pipe(
+      Effect.filterOrFail(
+        (session) =>
+          session.subject !== resourceDeviceSubject ||
+          [
+            "/api/projects",
+            "/api/orchestration/shell",
+            "/api/auth/resources",
+            "/api/auth/resources/change",
+            "/api/auth/websocket-ticket/rpc",
+          ].includes(Option.getOrNull(requestUrl(request))?.pathname ?? ""),
+        () => new ServerAuthInvalidCredentialError({ diagnostic: "Resource access denied." }),
+      ),
+      Effect.withSpan("EnvironmentAuth.authenticateHttpRequest"),
+    );
 
   const authenticateWebSocketUpgrade: EnvironmentAuth["Service"]["authenticateWebSocketUpgrade"] =
     Effect.fn("EnvironmentAuth.authenticateWebSocketUpgrade")(function* (request, use) {
@@ -1629,6 +1668,10 @@ export const make = Effect.gen(function* () {
           const session = yield* sessions
             .verifyWebSocketToken(websocketTicket)
             .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
+          if (session.subject === resourceDeviceSubject && use !== "rpc")
+            return yield* new ServerAuthInvalidCredentialError({
+              diagnostic: "Resource access denied.",
+            });
           if (session.audience !== undefined && session.audience !== use) {
             return yield* new ServerAuthInvalidCredentialError({
               diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
@@ -1668,7 +1711,12 @@ export const make = Effect.gen(function* () {
         }
       }
 
-      return yield* authenticateRequest(request);
+      const session = yield* authenticateRequest(request);
+      if (session.subject === resourceDeviceSubject && use !== "rpc")
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: "Resource access denied.",
+        });
+      return session;
     });
 
   /** The expiry of a verified peer link session, moved out when this use finds it a step short. */
@@ -1868,7 +1916,10 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 ) {
   const remoteAllowed = ManagedLimits.allowsRemoteClients(policy);
   const disallowed = new Set<string>();
-  if (!remoteAllowed) disallowed.add(LINK_PAIRED_SUBJECTS.link);
+  if (!remoteAllowed) {
+    disallowed.add(LINK_PAIRED_SUBJECTS.link);
+    disallowed.add(resourceDeviceSubject);
+  }
   if (!ManagedLimits.allowsConnect(policy)) disallowed.add(LINK_PAIRED_SUBJECTS.connect);
   if (disallowed.size === 0) return;
   const sessions = (yield* stores.sessions.listActive()).filter(

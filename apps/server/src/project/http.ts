@@ -3,6 +3,7 @@ import {
   EnvironmentHttpApi,
   requiredScopesForProjectMutation,
 } from "@t3tools/contracts";
+import { resourceDeviceSubject, workspaceIds } from "../auth/DeviceResources.ts";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
@@ -47,7 +48,16 @@ export const layer = HttpApiBuilder.group(
         "snapshot",
         Effect.fn("environment.projects.snapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          if (principal.subject === resourceDeviceSubject) {
+            const snapshot = yield* projects.snapshot.pipe(
+              Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),
+            );
+            const allowed = yield* workspaceIds(principal.sessionId).pipe(
+              Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),
+            );
+            return { ...snapshot, projects: snapshot.projects.filter((p) => allowed.has(p.id)) };
+          }
           return yield* projects.snapshot.pipe(
             traceLocalHandlerWork,
             Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),

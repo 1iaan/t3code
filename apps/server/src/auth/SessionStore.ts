@@ -404,6 +404,7 @@ export class SessionStore extends Context.Service<
     readonly cookieName: string;
     readonly legacyCookieName: string | undefined;
     readonly issue: (input?: {
+      readonly resourcePairingLinkId?: string;
       readonly ttl?: Duration.Duration;
       readonly subject?: string;
       readonly method?: ServerAuthSessionMethod;
@@ -756,6 +757,9 @@ const make = Effect.gen(function* () {
       const token = yield* signClaims(claims);
       const client = input?.client ?? createDefaultClientMetadata();
       const sessionRecord = {
+        ...(input?.resourcePairingLinkId
+          ? { resourcePairingLinkId: input.resourcePairingLinkId }
+          : {}),
         sessionId,
         subject: claims.sub,
         scopes: claims.scopes,
