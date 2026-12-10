@@ -296,7 +296,7 @@ import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAut
 import * as Schedule from "effect/Schedule";
 import * as DeviceShell from "./orchestration-v2/DeviceShell.ts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
-import { workspaceIds, resourceDeviceSubject } from "./auth/DeviceResources.ts";
+import { visibleProviders, workspaceIds, resourceDeviceSubject } from "./auth/DeviceResources.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -2454,7 +2454,10 @@ export const layerWsRpc = (
             keybindingsConfigPath: "/",
             keybindings: [],
             issues: [],
-            providers: [],
+            providers: yield* visibleProviders(
+              currentSessionId,
+              yield* providerRegistry.getProviders,
+            ).pipe(Effect.orDie),
             availableEditors: [],
             observability: {
               logsDirectoryPath: "/",
@@ -3177,7 +3180,14 @@ export const layerWsRpc = (
                   ),
                 ),
                 Schedule.spaced("2 seconds"),
-              ).pipe(Stream.changesWith(sameJsonValue))
+              ).pipe(
+                Stream.changesWith((previous, next) => sameJsonValue(previous, next)),
+                Stream.flatMap((item): Stream.Stream<OrchestrationV2ShellStreamItem> =>
+                  input.requestCompletionMarker
+                    ? rpcInitialItems([item, { kind: "synchronized" }])
+                    : Stream.make(item),
+                ),
+              )
             : Stream.unwrap(subscribeOrchestrationV2Shell(input)),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           restricted
@@ -4488,15 +4498,20 @@ export const layerWsRpc = (
           Stream.unwrap(
             Effect.gen(function* () {
               if (restricted) {
-                const config = yield* loadServerConfig({
-                  usageLimitsCommand: false,
-                  workspaceSnapshotsOnDemand: false,
-                  deferOpenDiscovery: true,
-                });
-                return Stream.concat(
-                  Stream.make({ version: 1 as const, type: "snapshot" as const, config }),
-                  Stream.never,
-                );
+                return Stream.fromEffectSchedule(
+                  loadServerConfig({
+                    usageLimitsCommand: false,
+                    workspaceSnapshotsOnDemand: false,
+                    deferOpenDiscovery: true,
+                  }).pipe(
+                    Effect.map((config) => ({
+                      version: 1 as const,
+                      type: "snapshot" as const,
+                      config,
+                    })),
+                  ),
+                  Schedule.spaced("2 seconds"),
+                ).pipe(Stream.changesWith((previous, next) => sameJsonValue(previous, next, true)));
               }
               const omitKeybindings = input.omitKeybindings === true;
               const keybindingsOverridesOnly =
@@ -4705,6 +4720,23 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeServerLifecycle]: (_input) =>
           Stream.unwrap(
             Effect.gen(function* () {
+              if (restricted) {
+                const environment = yield* serverEnvironment.getDescriptor;
+                return Stream.concat(
+                  Stream.make<ServerLifecycleStreamEvent>({
+                    version: 1,
+                    sequence: 1,
+                    type: "welcome",
+                    payload: {
+                      environment,
+                      cwd: "/",
+                      projectName: "Workspaces",
+                      bootstrapStatus: "complete",
+                    },
+                  }),
+                  Stream.never,
+                );
+              }
               const liveBuffer = yield* Queue.unbounded<ServerLifecycleStreamEvent>();
               yield* Effect.forkScoped(
                 lifecycleEvents.stream.pipe(

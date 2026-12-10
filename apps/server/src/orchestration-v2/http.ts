@@ -220,6 +220,7 @@ export const layer = HttpApiBuilder.group(
           const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           if (principal.subject === resourceDeviceSubject)
             return yield* DeviceShell.snapshot(principal.sessionId).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
               Effect.catch((cause) =>
                 failEnvironmentInternal("orchestration_snapshot_failed", cause),
               ),

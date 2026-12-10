@@ -25,6 +25,7 @@ import {
 import type { AuthEnvironmentScope, DpopFailureReason } from "@t3tools/contracts";
 import { parseOAuthScope } from "@t3tools/shared/oauthScope";
 import { causeErrorTag } from "@t3tools/shared/observability";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -298,6 +299,7 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const sql = yield* SqlClient.SqlClient;
 
     return handlers
       .handle(
@@ -519,6 +521,7 @@ export const layer = HttpApiBuilder.group(
             }
             return yield* Resources.read(principal);
           },
+          Effect.provideService(SqlClient.SqlClient, sql),
           Effect.catchTags({
             SqlError: (error) => failEnvironmentInternal("internal_error", error),
           }),
@@ -536,6 +539,7 @@ export const layer = HttpApiBuilder.group(
             }
             return true;
           },
+          Effect.provideService(SqlClient.SqlClient, sql),
           Effect.catchTags({
             SqlError: (error) => failEnvironmentInternal("internal_error", error),
           }),

@@ -385,6 +385,7 @@ const resourceMethods = new Set<string>([
   WS_METHODS.serverProbe,
   WS_METHODS.projectsCreateNew,
   WS_METHODS.subscribeServerConfig,
+  WS_METHODS.subscribeServerLifecycle,
   WS_METHODS.serverGetConfig,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
   ORCHESTRATION_V2_WS_METHODS.subscribeThread,

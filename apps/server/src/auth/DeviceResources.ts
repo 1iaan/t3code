@@ -123,14 +123,55 @@ export const change = Effect.fn("DeviceResources.change")(function* (
   );
 });
 
+const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(function* (
+  sessionId: string,
+  kind: "workspace" | "model",
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const now = DateTime.formatIso(yield* DateTime.now);
+  return yield* sql<{ instanceId: string; id: string }>`
+    SELECT r.provider_instance_id AS instanceId, r.resource_id AS id
+    FROM auth_resources r JOIN auth_sessions s ON s.session_id = ${sessionId}
+    WHERE s.revoked_at IS NULL AND s.expires_at > ${now} AND r.kind = ${kind}
+      AND (r.owner_session_id = s.session_id OR (r.kind = 'model' AND r.public_model = 1)
+        OR EXISTS (SELECT 1 FROM auth_resource_grants g
+          WHERE g.resource_key = r.id AND g.session_id = s.session_id))
+  `;
+});
+
 export const workspaceIds = Effect.fn("DeviceResources.workspaceIds")(function* (
   sessionId: string,
 ) {
-  const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<{ id: string }>`
-    SELECT r.resource_id AS id FROM auth_resources r
-    WHERE r.kind = 'workspace' AND (r.owner_session_id = ${sessionId} OR EXISTS
-      (SELECT 1 FROM auth_resource_grants g WHERE g.resource_key = r.id AND g.session_id = ${sessionId}))
-  `;
+  const rows = yield* accessibleResources(sessionId, "workspace");
   return new Set(rows.map((row) => row.id));
+});
+
+export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(function* (
+  sessionId: string,
+  providers: ReadonlyArray<ServerProvider>,
+) {
+  const rows = yield* accessibleResources(sessionId, "model");
+  const keys = new Set(rows.map((row) => JSON.stringify([row.instanceId, row.id])));
+  return providers.flatMap((provider) => {
+    const models = provider.models
+      .filter((model) => keys.has(JSON.stringify([provider.instanceId, model.slug])))
+      .map(({ slug, name, isCustom, capabilities }) => ({ slug, name, isCustom, capabilities }));
+    if (models.length === 0) return [];
+    return [
+      {
+        instanceId: provider.instanceId,
+        driver: provider.driver,
+        ...(provider.displayName ? { displayName: provider.displayName } : {}),
+        enabled: provider.enabled,
+        installed: provider.installed,
+        version: provider.version,
+        status: provider.status,
+        auth: { status: provider.auth.status },
+        checkedAt: provider.checkedAt,
+        models,
+        slashCommands: [],
+        skills: [],
+      } satisfies ServerProvider,
+    ];
+  });
 });
