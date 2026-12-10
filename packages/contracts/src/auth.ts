@@ -511,9 +511,24 @@ export const AuthRevokeConnectDeviceResult = Schema.Struct({
 });
 export type AuthRevokeConnectDeviceResult = typeof AuthRevokeConnectDeviceResult.Type;
 
+export const AuthResourceModel = Schema.Struct({
+  instanceId: TrimmedNonEmptyString,
+  modelId: TrimmedNonEmptyString,
+});
+export type AuthResourceModel = typeof AuthResourceModel.Type;
+
 export const AuthResourceSnapshot = Schema.Struct({
   administrator: Schema.Boolean,
   codexTestEnabled: Schema.optionalKey(Schema.Boolean),
+  creatableModels: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...AuthResourceModel.fields,
+        providerName: Schema.String,
+        name: Schema.String,
+      }),
+    ),
+  ),
   resources: Schema.Array(
     Schema.Struct({
       key: Schema.Int,
@@ -538,6 +553,7 @@ export const AuthResourceChange = Schema.Union([
   }),
   Schema.Struct({ action: Schema.Literal("public"), key: Schema.Int, enabled: Schema.Boolean }),
   Schema.Struct({ action: Schema.Literal("codex-test"), enabled: Schema.Boolean }),
+  Schema.Struct({ action: Schema.Literal("create-model"), ...AuthResourceModel.fields }),
 ]);
 export type AuthResourceChange = typeof AuthResourceChange.Type;
 

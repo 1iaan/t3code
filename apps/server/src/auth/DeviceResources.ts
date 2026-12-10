@@ -1,5 +1,7 @@
 import {
   AuthAccessWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthResourceModel,
   type AuthResourceChange,
   type AuthResourceSnapshot,
   type EnvironmentSessionPrincipalShape,
@@ -32,13 +34,71 @@ const encodeModelKeys = Schema.encodeSync(
   Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
 );
 const decodeGrantIds = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const creatableModelsConfig = Config.schema(
+  Schema.fromJsonString(Schema.Array(AuthResourceModel)),
+  "T3CODE_DEVICE_RESOURCE_CREATABLE_MODELS",
+).pipe(Config.withDefault([]));
+
+const configuredModelCreations = Effect.gen(function* () {
+  return (yield* resourceMode) ? yield* creatableModelsConfig : [];
+});
+
+const sameModel = (instanceId: string, slug: string, model: AuthResourceModel) =>
+  instanceId === model.instanceId && slug === model.modelId;
+
+const canCreateModel = (principal: Principal) =>
+  isAdministrator(principal) ||
+  (principal.scopes.has(AuthOrchestrationOperateScope) &&
+    (principal.subject === resourceDeviceSubject || principal.subject === legacyPairedSubject));
+
+const modelCreationChoices = (providers: ReadonlyArray<ServerProvider>) =>
+  configuredModelCreations.pipe(
+    Effect.map((configured) =>
+      providers.flatMap((provider) =>
+        provider.enabled
+          ? provider.models
+              .filter((model) =>
+                configured.some((entry) => sameModel(provider.instanceId, model.slug, entry)),
+              )
+              .map((model) => ({
+                instanceId: provider.instanceId,
+                modelId: model.slug,
+                providerName: provider.displayName ?? provider.instanceId,
+                name: model.name,
+              }))
+          : [],
+      ),
+    ),
+  );
+
+const creatableModelsForDevice = Effect.fn("DeviceResources.creatableModels")(function* (
+  principal: Principal,
+  providers: ReadonlyArray<ServerProvider>,
+) {
+  if (!canCreateModel(principal)) return [];
+  const configured = yield* modelCreationChoices(providers);
+  if (configured.length === 0) return [];
+  const sql = yield* SqlClient.SqlClient;
+  const existing = yield* sql<AuthResourceModel>`
+    SELECT provider_instance_id AS instanceId, resource_id AS modelId
+    FROM auth_resources WHERE kind = 'model'
+  `;
+  return configured.filter(
+    (model) => !existing.some((entry) => sameModel(model.instanceId, model.modelId, entry)),
+  );
+});
 
 export const registerCatalog = Effect.fn("DeviceResources.registerCatalog")(function* (
   providers: ReadonlyArray<ServerProvider>,
 ) {
   const sql = yield* SqlClient.SqlClient;
+  const reserved = yield* configuredModelCreations;
   const models = providers.flatMap((provider) =>
-    provider.models.map((model) => [provider.instanceId, model.slug] as const),
+    provider.models
+      .filter(
+        (model) => !reserved.some((entry) => sameModel(provider.instanceId, model.slug, entry)),
+      )
+      .map((model) => [provider.instanceId, model.slug] as const),
   );
   yield* sql`
     INSERT INTO auth_resources (kind, provider_instance_id, resource_id)
@@ -55,7 +115,10 @@ export const codexTestEnabled = Effect.fn("DeviceResources.codexTestEnabled")(fu
   return policy?.enabled === 1;
 });
 
-export const read = Effect.fn("DeviceResources.read")(function* (principal: Principal) {
+export const read = Effect.fn("DeviceResources.read")(function* (
+  principal: Principal,
+  providers: ReadonlyArray<ServerProvider> = [],
+) {
   const sql = yield* SqlClient.SqlClient;
   const admin = isAdministrator(principal);
   const now = DateTime.formatIso(yield* DateTime.now);
@@ -94,8 +157,10 @@ export const read = Effect.fn("DeviceResources.read")(function* (principal: Prin
           AND (subject = ${resourceDeviceSubject} OR (${Number(legacyPairs)} = 1 AND subject = ${legacyPairedSubject})) ORDER BY label, id
       `
       : [];
+  const creatableModels = yield* creatableModelsForDevice(principal, providers);
   return {
     administrator: admin,
+    ...(creatableModels.length === 0 ? {} : { creatableModels }),
     ...(admin && legacyPairs ? { codexTestEnabled: yield* codexTestEnabled() } : {}),
     devices,
     resources: rows.map((row) => ({
@@ -114,6 +179,7 @@ export const read = Effect.fn("DeviceResources.read")(function* (principal: Prin
 export const change = Effect.fn("DeviceResources.change")(function* (
   principal: Principal,
   input: AuthResourceChange,
+  providers: ReadonlyArray<ServerProvider> = [],
 ) {
   const sql = yield* SqlClient.SqlClient;
   const admin = isAdministrator(principal);
@@ -121,14 +187,28 @@ export const change = Effect.fn("DeviceResources.change")(function* (
     Effect.gen(function* () {
       const now = DateTime.formatIso(yield* DateTime.now);
       const [session] = yield* sql`SELECT 1 FROM auth_sessions
-        WHERE session_id = ${principal.sessionId} AND subject = ${principal.subject}
-          AND revoked_at IS NULL AND expires_at > ${now}`;
+        WHERE session_id = ${principal.sessionId} AND revoked_at IS NULL AND expires_at > ${now}
+          AND (subject = ${principal.subject}
+            OR (subject = ${legacyPairedSubject} AND ${principal.subject} = ${resourceDeviceSubject}))`;
       if (!session) return false;
 
       if (input.action === "codex-test") {
         if (!admin || !(yield* resourceMode.pipe(Effect.orElseSucceed(() => false)))) return false;
         yield* sql`UPDATE auth_resource_policy SET codex_test_enabled = ${Number(input.enabled)} WHERE singleton = 1`;
         return true;
+      }
+      if (input.action === "create-model") {
+        if (!canCreateModel(principal)) return false;
+        const allowed = (yield* modelCreationChoices(providers)).some((model) =>
+          sameModel(input.instanceId, input.modelId, model),
+        );
+        if (!allowed) return false;
+        const rows = yield* sql`
+          INSERT INTO auth_resources (kind, provider_instance_id, resource_id, owner_session_id)
+          VALUES ('model', ${input.instanceId}, ${input.modelId}, ${principal.sessionId})
+          ON CONFLICT DO NOTHING RETURNING id
+        `;
+        return rows.length === 1;
       }
       const resource = yield* sql`SELECT 1 FROM auth_resources WHERE id = ${input.key}
       AND (${Number(admin)} OR owner_session_id = ${principal.sessionId})`;

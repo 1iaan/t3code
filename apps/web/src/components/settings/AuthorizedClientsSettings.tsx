@@ -629,9 +629,10 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     dialogOpen ? authEnvironment.resources({ environmentId, input: null }) : null,
   );
   const [resourceKeys, setResourceKeys] = useState<number[]>([]);
+  const resourcePairing = resources.data?.codexTestEnabled !== undefined;
   const selectedScopes = pairingScopes.filter((scope) => delegatableScopes.includes(scope));
-  const terminalSelected = selectedScopes.includes(AuthTerminalOperateScope);
-  const relayAdminSelected = selectedScopes.includes(AuthRelayConfigureScope);
+  const terminalSelected = !resourcePairing && selectedScopes.includes(AuthTerminalOperateScope);
+  const relayAdminSelected = !resourcePairing && selectedScopes.includes(AuthRelayConfigureScope);
   const [isCreatingPairingLink, setIsCreatingPairingLink] = useState(false);
 
   const handlePairingDialogOpenChange = (open: boolean) => {
@@ -659,7 +660,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     const result = await createPairingCredential({
       environmentId,
       input: {
-        resourceKeys,
+        ...(resourcePairing ? { resourceKeys } : {}),
         ...(trimmedLabel ? { label: trimmedLabel } : {}),
         scopes: selectedScopes,
       },
@@ -846,17 +847,17 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                 <p className="text-xs text-destructive">
                   <T>Select at least one permission.</T>
                 </p>
-              ) : selectedScopes.includes(AuthAccessWriteScope) ? (
+              ) : !resourcePairing && selectedScopes.includes(AuthAccessWriteScope) ? (
                 <p className="text-xs text-warning">
                   <T>This client can create or revoke access for other devices.</T>
                 </p>
               ) : null}
             </section>
-            <section className="grid gap-3">
+            {resources.error ? <p role="alert">{resources.error}</p> : null}
+            <section className={resourcePairing ? "grid gap-3" : "hidden"}>
               <h3>
                 <T>Resource access</T>
               </h3>
-              {resources.error ? <p role="alert">{resources.error}</p> : null}
               {Array.from(new Set(resources.data?.resources.map((r) => r.instanceId))).map(
                 (instance) => (
                   <fieldset key={instance} className="grid gap-1">

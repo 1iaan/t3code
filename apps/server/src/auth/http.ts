@@ -541,17 +541,15 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.auth.resourceSharing")(
           function* () {
             const principal = yield* EnvironmentAuthenticatedPrincipal;
-            if (Resources.isAdministrator(principal)) {
-              const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
-              if (Option.isSome(registry)) {
-                yield* Resources.registerCatalog(yield* registry.value.getProviders);
-              }
-            }
-            return yield* Resources.read(principal);
+            const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+            const providers = Option.isSome(registry) ? yield* registry.value.getProviders : [];
+            if (Resources.isAdministrator(principal)) yield* Resources.registerCatalog(providers);
+            return yield* Resources.read(principal, providers);
           },
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.catchTags({
             SqlError: (error) => failEnvironmentInternal("internal_error", error),
+            ConfigError: (error) => failEnvironmentInternal("internal_error", error),
           }),
         ),
       )
@@ -560,17 +558,23 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.auth.changeResourceSharing")(
           function* (args) {
             const principal = yield* EnvironmentAuthenticatedPrincipal;
-            if (!(yield* Resources.change(principal, args.payload))) {
+            const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+            const providers =
+              args.payload.action === "create-model" && Option.isSome(registry)
+                ? yield* registry.value.getProviders
+                : [];
+            if (!(yield* Resources.change(principal, args.payload, providers))) {
               return yield* new EnvironmentHttpForbiddenError({
                 message: "Resource sharing denied.",
               });
             }
-            if (!args.payload.enabled) yield* cancelRevokedQueue;
+            if ("enabled" in args.payload && !args.payload.enabled) yield* cancelRevokedQueue;
             return true;
           },
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.catchTags({
             SqlError: (error) => failEnvironmentInternal("internal_error", error),
+            ConfigError: (error) => failEnvironmentInternal("internal_error", error),
           }),
         ),
       )

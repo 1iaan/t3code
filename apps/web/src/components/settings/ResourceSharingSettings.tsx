@@ -1,4 +1,4 @@
-import { AuthSessionId, type AuthResourceChange } from "@t3tools/contracts";
+import { AuthSessionId, type AuthResourceChange, type AuthResourceModel } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 import { authEnvironment } from "~/state/auth";
@@ -9,6 +9,10 @@ import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { SettingsPageContainer } from "./settingsLayout";
 
+function modelValue(model: AuthResourceModel) {
+  return JSON.stringify([model.instanceId, model.modelId]);
+}
+
 export function ResourceSharingSettings() {
   const environmentId = usePrimaryEnvironmentId();
   const query = useEnvironmentQuery(
@@ -16,17 +20,31 @@ export function ResourceSharingSettings() {
   );
   const change = useAtomCommand(authEnvironment.changeResource);
   const [kind, setKind] = useState<"workspace" | "model">("workspace");
-  const [selectedKey, setSelectedKey] = useState<number>();
+  const [selectedResource, setSelectedResource] = useState<number | AuthResourceModel>();
+  const [modelToCreate, setModelToCreate] = useState<string>();
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
   const gt = useGT();
   const choices = query.data?.resources.filter((r) => r.kind === kind) ?? [];
-  const selected = choices.find((r) => r.key === selectedKey) ?? choices[0];
+  const selected =
+    choices.find((resource) =>
+      typeof selectedResource === "object"
+        ? resource.instanceId === selectedResource.instanceId &&
+          resource.name === selectedResource.modelId
+        : resource.key === selectedResource,
+    ) ?? choices[0];
+  const creatableModels = query.data?.creatableModels ?? [];
+  const newModel =
+    creatableModels.find((model) => modelValue(model) === modelToCreate) ?? creatableModels[0];
   async function update(input: AuthResourceChange) {
     if (!environmentId) return;
     setPending(true);
     const result = await change({ environmentId, input });
     setFailed(result._tag !== "Success");
+    if (result._tag === "Success" && input.action === "create-model") {
+      setSelectedResource({ instanceId: input.instanceId, modelId: input.modelId });
+      setModelToCreate(undefined);
+    }
     query.refresh();
     setPending(false);
   }
@@ -63,6 +81,36 @@ export function ResourceSharingSettings() {
           <T>Enable administrator Codex testing</T>
         </label>
       ) : null}
+      {kind === "model" && newModel ? (
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="grid gap-1">
+            <T>Model to create</T>
+            <select
+              disabled={pending}
+              value={modelValue(newModel)}
+              onChange={(event) => setModelToCreate(event.target.value)}
+            >
+              {creatableModels.map((model) => (
+                <option key={modelValue(model)} value={modelValue(model)}>
+                  {model.providerName} / {model.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Button
+            disabled={pending}
+            onClick={() =>
+              void update({
+                action: "create-model",
+                instanceId: newModel.instanceId,
+                modelId: newModel.modelId,
+              })
+            }
+          >
+            <T>Create model</T>
+          </Button>
+        </div>
+      ) : null}
       {query.error ? (
         <p role="alert">{query.error}</p>
       ) : selected ? (
@@ -70,7 +118,7 @@ export function ResourceSharingSettings() {
           <select
             aria-label={gt`Resource`}
             value={selected.key}
-            onChange={(e) => setSelectedKey(Number(e.target.value))}
+            onChange={(e) => setSelectedResource(Number(e.target.value))}
           >
             {choices.map((r) => (
               <option key={r.key} value={r.key}>
