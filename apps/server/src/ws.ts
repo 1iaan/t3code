@@ -296,6 +296,7 @@ import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAut
 import * as Schedule from "effect/Schedule";
 import * as DeviceShell from "./orchestration-v2/DeviceShell.ts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import * as DeviceExecution from "./auth/DeviceExecution.ts";
 import { mayReadThread, visibleProviders, resourceDeviceSubject } from "./auth/DeviceResources.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
@@ -2451,6 +2452,74 @@ export const layerWsRpc = (
         );
       };
 
+      const authorizeDeviceCommand = Effect.fn("ws.authorizeDeviceCommand")(function* (
+        command: OrchestrationV2Command,
+      ) {
+        if (!restricted) return command;
+        const denied = () =>
+          new OrchestrationV2DispatchCommandError({
+            commandId: command.commandId,
+            commandType: command.type,
+            message: "Workspace or model access denied.",
+          });
+        if (
+          command.type !== "message.dispatch" ||
+          command.attachments.length !== 0 ||
+          command.context !== undefined ||
+          command.guestMessageId !== undefined ||
+          command.sourcePlanRef !== undefined
+        )
+          return yield* denied();
+        const thread = yield* threadManagement
+          .getThreadShell(command.threadId)
+          .pipe(Effect.mapError(denied));
+        if (!thread || thread.worktreePath !== null) return yield* denied();
+        const selected = command.modelSelection ?? thread.modelSelection;
+        const modelSelection = { instanceId: selected.instanceId, model: selected.model };
+        const allowed = yield* DeviceExecution.mayExecute({
+          device: currentSessionId,
+          projectId: thread.projectId,
+          modelSelection,
+        }).pipe(Effect.orElseSucceed(() => false));
+        if (!allowed) return yield* denied();
+        return {
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`device-resource:${currentSessionId}:${command.commandId}`),
+          threadId: command.threadId,
+          messageId: DeviceExecution.messageIdForDevice(currentSessionId, command.messageId),
+          text: command.text,
+          modelSelection,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+        } satisfies OrchestrationV2Command;
+      });
+
+      const loadDeviceServerConfig = Effect.fn("ws.loadDeviceServerConfig")(function* () {
+        return {
+          environment: yield* serverEnvironment.getDescriptor,
+          auth: yield* serverAuth.getDescriptor(),
+          cwd: "/",
+          keybindingsConfigPath: "/",
+          keybindings: [],
+          issues: [],
+          providers: yield* visibleProviders(
+            currentSessionId,
+            yield* providerRegistry.getProviders,
+          ).pipe(Effect.orDie),
+          availableEditors: [],
+          observability: {
+            logsDirectoryPath: "/",
+            localTracingEnabled: false,
+            otlpMetricsEnabled: false,
+            otlpTracesEnabled: false,
+            otlpLogsEnabled: false,
+          },
+          settings: DEFAULT_SERVER_SETTINGS,
+        };
+      });
+
       const loadServerConfig = Effect.fn("ws.loadServerConfig")(function* (options: {
         readonly usageLimitsCommand: boolean;
         readonly workspaceSnapshotsOnDemand: boolean;
@@ -2460,28 +2529,6 @@ export const layerWsRpc = (
         readonly catalogDigests?: boolean;
         readonly directEndpoints?: Effect.Effect<ReadonlyArray<ServerDirectEndpoint>>;
       }) {
-        if (restricted)
-          return {
-            environment: yield* serverEnvironment.getDescriptor,
-            auth: yield* serverAuth.getDescriptor(),
-            cwd: "/",
-            keybindingsConfigPath: "/",
-            keybindings: [],
-            issues: [],
-            providers: yield* visibleProviders(
-              currentSessionId,
-              yield* providerRegistry.getProviders,
-            ).pipe(Effect.orDie),
-            availableEditors: [],
-            observability: {
-              logsDirectoryPath: "/",
-              localTracingEnabled: false,
-              otlpMetricsEnabled: false,
-              otlpTracesEnabled: false,
-              otlpLogsEnabled: false,
-            },
-            settings: DEFAULT_SERVER_SETTINGS,
-          };
         const {
           keybindingsConfig,
           currentProviders,
@@ -2732,59 +2779,63 @@ export const layerWsRpc = (
         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
-        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
-          Effect.annotateCurrentSpan({
-            "orchestration_v2.command_id": command.commandId,
-            "orchestration_v2.command_type": command.type,
-            "orchestration_v2.thread_id":
-              command.type === "thread.fork" || command.type === "thread.merge_back"
-                ? command.targetThreadId
-                : command.type === "delegated_task.request" ||
-                    command.type === "delegated_task.wake-policy" ||
-                    command.type === "delegated_task.completion-delivery.acknowledge" ||
-                    command.type === "delegated_task.completion-delivery.dispose" ||
-                    command.type === "thread.created.record"
-                  ? command.parentThreadId
-                  : command.threadId,
-            ...(command.type === "thread.fork" || command.type === "thread.merge_back"
-              ? { "orchestration_v2.source_thread_id": command.sourceThreadId }
-              : {}),
-          }).pipe(
-            Effect.andThen(
-              startup
-                .enqueueCommand(
-                  (command.type === "prepared-run.retry"
-                    ? threadLaunch.retryPreparation(command)
-                    : ThreadMessageIntake.dispatchCommand(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            "creationSource" in command ? command.creationSource : "web",
-                        }),
-                        {
-                          managesProviders:
-                            currentSession.scopes.includes(AuthProvidersManageScope),
-                        },
-                      )
-                  ).pipe(Effect.provide(intakeContext)),
-                )
-                .pipe(
-                  Effect.tap((result) =>
-                    result.replayed ? Effect.void : recordClientCommandAnalytics(command),
-                  ),
-                  Effect.map((result) => ({ sequence: result.sequence })),
-                  Effect.mapError((cause) => {
-                    if (cause._tag === "EnvironmentAuthorizationError") return cause;
-                    const detail = userFacingDispatchErrorMessage(cause);
-                    return new OrchestrationV2DispatchCommandError({
-                      commandId: command.commandId,
-                      commandType: command.type,
-                      message: detail ?? "Failed to dispatch orchestration V2 command",
-                      ...(detail === undefined ? {} : { detail }),
-                      cause,
-                    });
-                  }),
+        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (request) =>
+          authorizeDeviceCommand(request).pipe(
+            Effect.flatMap((command) =>
+              Effect.annotateCurrentSpan({
+                "orchestration_v2.command_id": command.commandId,
+                "orchestration_v2.command_type": command.type,
+                "orchestration_v2.thread_id":
+                  command.type === "thread.fork" || command.type === "thread.merge_back"
+                    ? command.targetThreadId
+                    : command.type === "delegated_task.request" ||
+                        command.type === "delegated_task.wake-policy" ||
+                        command.type === "delegated_task.completion-delivery.acknowledge" ||
+                        command.type === "delegated_task.completion-delivery.dispose" ||
+                        command.type === "thread.created.record"
+                      ? command.parentThreadId
+                      : command.threadId,
+                ...(command.type === "thread.fork" || command.type === "thread.merge_back"
+                  ? { "orchestration_v2.source_thread_id": command.sourceThreadId }
+                  : {}),
+              }).pipe(
+                Effect.andThen(
+                  startup
+                    .enqueueCommand(
+                      (command.type === "prepared-run.retry"
+                        ? threadLaunch.retryPreparation(command)
+                        : ThreadMessageIntake.dispatchCommand(
+                            ThreadManagementService.withCreationProvenance(command, {
+                              createdBy: "user",
+                              creationSource:
+                                "creationSource" in command ? command.creationSource : "web",
+                            }),
+                            {
+                              managesProviders:
+                                currentSession.scopes.includes(AuthProvidersManageScope),
+                            },
+                          )
+                      ).pipe(Effect.provide(intakeContext)),
+                    )
+                    .pipe(
+                      Effect.tap((result) =>
+                        result.replayed ? Effect.void : recordClientCommandAnalytics(command),
+                      ),
+                      Effect.map((result) => ({ sequence: result.sequence })),
+                      Effect.mapError((cause) => {
+                        if (cause._tag === "EnvironmentAuthorizationError") return cause;
+                        const detail = userFacingDispatchErrorMessage(cause);
+                        return new OrchestrationV2DispatchCommandError({
+                          commandId: command.commandId,
+                          commandType: command.type,
+                          message: detail ?? "Failed to dispatch orchestration V2 command",
+                          ...(detail === undefined ? {} : { detail }),
+                          cause,
+                        });
+                      }),
+                    ),
                 ),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
@@ -3027,11 +3078,60 @@ export const layerWsRpc = (
             Effect.tap(() => checkThreadRead(input.threadId)),
           );
         },
-        [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
-          Effect.annotateCurrentSpan({
+        [ORCHESTRATION_V2_WS_METHODS.launchThread]: (request) => {
+          const input = restricted
+            ? {
+                ...request,
+                commandId: CommandId.make(
+                  `device-resource:${currentSessionId}:${request.commandId}`,
+                ),
+                runtimeMode: "approval-required" as const,
+                generateTitle: false,
+                modelSelection: {
+                  instanceId: request.modelSelection.instanceId,
+                  model: request.modelSelection.model,
+                },
+                ...(request.initialMessage === undefined
+                  ? {}
+                  : {
+                      initialMessage: {
+                        messageId: DeviceExecution.messageIdForDevice(
+                          currentSessionId,
+                          request.initialMessage.messageId ?? request.commandId,
+                        ),
+                        text: request.initialMessage.text,
+                        attachments: [],
+                      },
+                    }),
+              }
+            : request;
+          const authorization = restricted
+            ? Effect.gen(function* () {
+                const allowed =
+                  request.workspaceStrategy.type === "root" &&
+                  request.workspaceStrategy.branch === undefined &&
+                  request.reuseExistingThread !== true &&
+                  request.initialMessage !== undefined &&
+                  request.initialMessage.attachments.length === 0 &&
+                  request.initialMessage.context === undefined &&
+                  (yield* DeviceExecution.mayExecute({
+                    device: currentSessionId,
+                    projectId: request.projectId,
+                    modelSelection: input.modelSelection,
+                  }).pipe(Effect.orElseSucceed(() => false)));
+                if (!allowed)
+                  return yield* new OrchestrationV2ThreadLaunchError({
+                    commandId: request.commandId,
+                    projectId: request.projectId,
+                    message: "Workspace or model access denied.",
+                  });
+              })
+            : Effect.void;
+          return Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": input.commandId,
             "orchestration_v2.project_id": input.projectId,
           }).pipe(
+            Effect.andThen(authorization),
             Effect.andThen(
               startup
                 .enqueueCommand(
@@ -3181,7 +3281,8 @@ export const layerWsRpc = (
                   }),
                 ),
             ),
-          ),
+          );
+        },
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
           restricted
             ? Stream.fromEffectSchedule(
@@ -3309,11 +3410,13 @@ export const layerWsRpc = (
         [WS_METHODS.serverProbe]: (_input) =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         [WS_METHODS.serverGetConfig]: (_input) =>
-          loadServerConfig({
-            usageLimitsCommand: false,
-            workspaceSnapshotsOnDemand: false,
-            deferOpenDiscovery: false,
-          }),
+          restricted
+            ? loadDeviceServerConfig()
+            : loadServerConfig({
+                usageLimitsCommand: false,
+                workspaceSnapshotsOnDemand: false,
+                deferOpenDiscovery: false,
+              }),
         [WS_METHODS.serverSearchAcpRegistry]: (input) =>
           acpRegistryCatalog
             .search(input)
@@ -4502,12 +4605,8 @@ export const layerWsRpc = (
             Effect.gen(function* () {
               if (restricted) {
                 return Stream.fromEffectSchedule(
-                  loadServerConfig({
-                    usageLimitsCommand: false,
-                    workspaceSnapshotsOnDemand: false,
-                    deferOpenDiscovery: true,
-                  }).pipe(
-                    Effect.map((config) => ({
+                  loadDeviceServerConfig().pipe(
+                    Effect.map((config): ServerConfigStreamEvent => ({
                       version: 1 as const,
                       type: "snapshot" as const,
                       config,
@@ -4726,17 +4825,19 @@ export const layerWsRpc = (
               if (restricted) {
                 const environment = yield* serverEnvironment.getDescriptor;
                 return Stream.concat(
-                  Stream.make<ServerLifecycleStreamEvent>({
-                    version: 1,
-                    sequence: 1,
-                    type: "welcome",
-                    payload: {
-                      environment,
-                      cwd: "/",
-                      projectName: "Workspaces",
-                      bootstrapStatus: "complete",
+                  Stream.fromIterable<ServerLifecycleStreamEvent>([
+                    {
+                      version: 1,
+                      sequence: 1,
+                      type: "welcome",
+                      payload: {
+                        environment,
+                        cwd: "/",
+                        projectName: "Workspaces",
+                        bootstrapStatus: "complete",
+                      },
                     },
-                  }),
+                  ]),
                   Stream.never,
                 );
               }

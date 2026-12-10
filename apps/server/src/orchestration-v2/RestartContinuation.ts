@@ -18,6 +18,7 @@ import type {
   ProjectionRuntimeRecoveryState,
 } from "./ProjectionStore.ts";
 
+import { deviceForMessage, messageIdForDevice } from "../auth/DeviceExecution.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -334,12 +335,13 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         : note.settled
           ? noteText
           : `${noteText}\n\n${CONTINUE_PROMPT}`;
+    const device = deviceForMessage(source.userMessageId);
     yield* threads
       .dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`command:restart-continuation:${input.sourceRunId}`),
         threadId: input.threadId,
-        messageId,
+        messageId: device === undefined ? messageId : messageIdForDevice(device, messageId),
         text,
         notification: {
           source: { kind: "system" },

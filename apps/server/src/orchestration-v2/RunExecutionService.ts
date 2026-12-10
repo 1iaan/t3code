@@ -654,6 +654,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly relatedThreadIds?: ReadonlyArray<ThreadId>;
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
   readonly readLatestProviderTurnOrdinal?: ProviderAdapter.ProviderAdapterV2TurnInput["readLatestProviderTurnOrdinal"];
+  readonly hasExecutionAccess?: Effect.Effect<boolean>;
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -2034,9 +2035,23 @@ export const layer: Layer.Layer<
           yield* trackChildLifecycle(event, deliveredEvent !== null);
           yield* scheduleIdleFlush;
         });
+        const checkExecutionAccess = input.hasExecutionAccess?.pipe(
+          Effect.filterOrFail(
+            (allowed) => allowed,
+            () => new Error("Workspace or model access revoked."),
+          ),
+        );
+        const providerEvents =
+          checkExecutionAccess === undefined
+            ? eventSubscription.events
+            : eventSubscription.events.pipe(
+                Stream.interruptWhen(
+                  Effect.repeat(checkExecutionAccess, Schedule.spaced("1 second")),
+                ),
+              );
         const providerEventFiber = yield* eventSink
           .consumeProviderEvents(
-            eventSubscription.events.pipe(
+            providerEvents.pipe(
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>
@@ -2384,7 +2399,8 @@ export const layer: Layer.Layer<
                             ),
                     ),
                   );
-        yield* Effect.andThen(shouldStart, startTurn).pipe(
+        yield* Effect.andThen(shouldStart, checkExecutionAccess ?? Effect.void).pipe(
+          Effect.andThen(startTurn),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>

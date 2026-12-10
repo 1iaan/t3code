@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 type Principal = Pick<EnvironmentSessionPrincipalShape, "sessionId" | "subject" | "scopes">;
@@ -22,16 +23,21 @@ export const isAdministrator = (principal: Principal) =>
     "reusable-dev-token-child",
   ].includes(principal.subject);
 
+const encodeModelKeys = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+);
+const decodeGrantIds = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 export const registerCatalog = Effect.fn("DeviceResources.registerCatalog")(function* (
   providers: ReadonlyArray<ServerProvider>,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const models = providers.flatMap((provider) =>
-    provider.models.map((model) => [provider.instanceId, model.slug]),
+    provider.models.map((model) => [provider.instanceId, model.slug] as const),
   );
   yield* sql`
     INSERT INTO auth_resources (kind, provider_instance_id, resource_id)
-    SELECT 'model', value ->> 0, value ->> 1 FROM json_each(${JSON.stringify(models)})
+    SELECT 'model', value ->> 0, value ->> 1 FROM json_each(${encodeModelKeys(models)})
     WHERE true ON CONFLICT (kind, provider_instance_id, resource_id) DO NOTHING
   `;
 });
@@ -85,7 +91,7 @@ export const read = Effect.fn("DeviceResources.read")(function* (principal: Prin
       owner: row.owner,
       publicModel: row.publicModel === 1,
       canManage: canManage(row.owner),
-      grants: JSON.parse(row.grants) as string[],
+      grants: decodeGrantIds(row.grants),
     })),
   } satisfies AuthResourceSnapshot;
 });
@@ -162,10 +168,15 @@ export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(fu
   providers: ReadonlyArray<ServerProvider>,
 ) {
   const rows = yield* accessibleResources(sessionId, "model");
-  const keys = new Set(rows.map((row) => JSON.stringify([row.instanceId, row.id])));
+  const keys = new Map<string, Set<string>>();
+  for (const { instanceId, id } of rows) {
+    const allowed = keys.get(instanceId) ?? new Set<string>();
+    allowed.add(id);
+    keys.set(instanceId, allowed);
+  }
   return providers.flatMap((provider) => {
     const models = provider.models
-      .filter((model) => keys.has(JSON.stringify([provider.instanceId, model.slug])))
+      .filter((model) => keys.get(provider.instanceId)?.has(model.slug))
       .map(({ slug, name, isCustom, capabilities }) => ({ slug, name, isCustom, capabilities }));
     if (models.length === 0) return [];
     return [

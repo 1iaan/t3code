@@ -49,6 +49,8 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
+import * as DeviceExecution from "../auth/DeviceExecution.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeRestoreMissingWorktree,
@@ -407,6 +409,7 @@ export const layer: Layer.Layer<
   | IdAllocator.IdAllocatorV2
   | FileSystem.FileSystem
   | Path.Path
+  | SqlClient.SqlClient
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService
   | GitWorkflowService.GitWorkflowService
@@ -429,6 +432,8 @@ export const layer: Layer.Layer<
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const sql = yield* SqlClient.SqlClient;
+    const settings = yield* ServerSettings.ServerSettingsService;
     const projects = yield* ProjectService.ProjectService;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
@@ -711,6 +716,26 @@ export const layer: Layer.Layer<
         return;
       }
       captureStartingRun(run);
+      const device = DeviceExecution.deviceForMessage(run.userMessageId);
+      const mayExecute =
+        device === undefined
+          ? Effect.succeed(true)
+          : DeviceExecution.mayExecute({
+              device,
+              projectId: projection.thread.projectId,
+              modelSelection: run.modelSelection,
+            }).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.provideService(ServerSettings.ServerSettingsService, settings),
+              Effect.provideService(Path.Path, path),
+              Effect.orElseSucceed(() => false),
+            );
+      if (!(yield* mayExecute)) {
+        return yield* new ProviderTurnStartError({
+          runId,
+          cause: "Workspace or model access denied.",
+        });
+      }
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
       const providerThread = projection.providerThreads.find(
@@ -2973,6 +2998,7 @@ export const layer: Layer.Layer<
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
         readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
+        ...(device === undefined ? {} : { hasExecutionAccess: mayExecute }),
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,

@@ -4,6 +4,7 @@ import {
   AuthAccessWriteScope,
   AuthStandardClientScopes,
   AuthGrantScope,
+  CommandId,
   EnvironmentAuthInvalidError,
   type EnvironmentAuthCredentialFailureReason,
   type EnvironmentAuthInvalidReason,
@@ -25,6 +26,8 @@ import {
 import type { AuthEnvironmentScope, DpopFailureReason } from "@t3tools/contracts";
 import { parseOAuthScope } from "@t3tools/shared/oauthScope";
 import { causeErrorTag } from "@t3tools/shared/observability";
+import * as DeviceExecution from "./DeviceExecution.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -301,6 +304,31 @@ export const layer = HttpApiBuilder.group(
     const sessions = yield* SessionStore.SessionStore;
     const sql = yield* SqlClient.SqlClient;
 
+    const threadManagement = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+    const cancelRevokedQueue = Option.match(threadManagement, {
+      onNone: () => Effect.void,
+      onSome: (threads) =>
+        DeviceExecution.revokedQueuedRuns().pipe(
+          Effect.flatMap((rows) =>
+            Effect.forEach(
+              rows,
+              ({ threadId, runId }) =>
+                threads
+                  .dispatch({
+                    type: "queued-run.cancel",
+                    commandId: CommandId.make(`revoke-device-run:${runId}`),
+                    threadId,
+                    runId,
+                  })
+                  .pipe(Effect.ignore),
+              { discard: true },
+            ),
+          ),
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.ignore,
+        ),
+    });
+
     return handlers
       .handle(
         "session",
@@ -537,6 +565,7 @@ export const layer = HttpApiBuilder.group(
                 message: "Resource sharing denied.",
               });
             }
+            if (!args.payload.enabled) yield* cancelRevokedQueue;
             return true;
           },
           Effect.provideService(SqlClient.SqlClient, sql),
@@ -621,6 +650,7 @@ export const layer = HttpApiBuilder.group(
               session.sessionId,
               args.payload.sessionId,
             );
+            if (revoked) yield* cancelRevokedQueue;
             return { revoked };
           },
           Effect.catchTags({
@@ -667,6 +697,7 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.identifier);
             const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
             const revokedCount = yield* serverAuth.revokeOtherClientSessions(session.sessionId);
+            if (revokedCount > 0) yield* cancelRevokedQueue;
             return { revokedCount };
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>

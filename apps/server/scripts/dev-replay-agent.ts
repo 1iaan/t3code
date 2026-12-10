@@ -218,6 +218,7 @@ function runAgent(): void {
       signal,
     );
 
+  const deviceReplay = process.argv.includes("--device-resource-replay");
   const playTurn = async (
     sessionId: string,
     turn: ReplayTurn,
@@ -229,6 +230,7 @@ function runAgent(): void {
     for (const recorded of turn.frames) {
       const frame = materialize(recorded.frame, live) as LogicalFrame;
       if (frame.kind === "request") {
+        if (deviceReplay) continue;
         await sleep(recorded.afterMs ?? FRAME_DELAY_MS, signal);
         if (signal.aborted) return;
         const id = nextAgentRequestId++;
