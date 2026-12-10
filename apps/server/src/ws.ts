@@ -2538,6 +2538,18 @@ export const layerWsRpc = (
             message: "Workspace or model access denied.",
           });
         if (
+          command.type === "prepared-run.retry" ||
+          command.type === "queue.resume" ||
+          command.type === "queued-run.start" ||
+          command.type === "run.interrupt"
+        ) {
+          yield* checkThreadRead(command.threadId).pipe(Effect.mapError(denied));
+          return {
+            ...command,
+            commandId: CommandId.make(`device-resource:${currentSessionId}:${command.commandId}`),
+          };
+        }
+        if (
           command.type !== "message.dispatch" ||
           command.attachments.length !== 0 ||
           command.context !== undefined ||
@@ -2567,9 +2579,28 @@ export const layerWsRpc = (
           text: command.text,
           modelSelection,
           attachments: [],
-          dispatchMode: { type: "queue_after_active" },
+          ...(command.manualContinuationOfRunId === undefined
+            ? { dispatchMode: { type: "queue_after_active" } }
+            : {
+                manualContinuationOfRunId: command.manualContinuationOfRunId,
+                dispatchMode: { type: "start_immediately" },
+              }),
         } satisfies OrchestrationV2Command;
       });
+
+      const deviceControlPath = yield* Path.Path;
+      const deviceRunControl: DeviceExecution.DeviceRunControl | null = restricted
+        ? {
+            device: currentSessionId,
+            mayExecute: (target) =>
+              DeviceExecution.mayExecute({ ...target, device: currentSessionId }).pipe(
+                Effect.provide(intakeContext),
+                Effect.provideService(SqlClient.SqlClient, sql),
+                Effect.provideService(Path.Path, deviceControlPath),
+                Effect.orElseSucceed(() => false),
+              ),
+          }
+        : null;
 
       const loadDeviceServerConfig = Effect.fn("ws.loadDeviceServerConfig")(function* () {
         const providers = yield* visibleProviders(
@@ -2903,7 +2934,10 @@ export const layerWsRpc = (
                                 currentSession.scopes.includes(AuthProvidersManageScope),
                             },
                           )
-                      ).pipe(Effect.provide(intakeContext)),
+                      ).pipe(
+                        Effect.provide(intakeContext),
+                        Effect.provideService(DeviceExecution.RunControl, deviceRunControl),
+                      ),
                     )
                     .pipe(
                       Effect.tap((result) =>

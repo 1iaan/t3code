@@ -35,6 +35,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
+import * as DeviceExecution from "../auth/DeviceExecution.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -3036,5 +3037,152 @@ it.effect("deletes a thread without reading its finished runs' history", () =>
       threadId,
     });
     assert.isNotNull((yield* projections.getThread(threadId)).deletedAt);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("resumes a held queue only for its authorized device", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:device-held-queue");
+    const projectId = ProjectId.make("project:device-held-queue");
+    const device = "device-a";
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("device-create-queue-thread"),
+      threadId,
+      projectId,
+      title: "Device queue",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    for (const id of ["first", "second"]) {
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`device-queue-${id}`),
+        threadId,
+        messageId: DeviceExecution.messageIdForDevice(device, id),
+        text: id,
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    const run = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+    yield* orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make("device-hold-queue"),
+      threadId,
+      runId: run.id,
+      holdQueue: true,
+    });
+    const resume = {
+      type: "queue.resume",
+      commandId: CommandId.make("device-resume-queue"),
+      threadId,
+    } as const;
+    const dispatchAs = (actor: string, allowed: boolean) =>
+      orchestrator.dispatch(resume).pipe(
+        Effect.provideService(DeviceExecution.RunControl, {
+          device: actor,
+          mayExecute: (target) =>
+            Effect.sync(() => {
+              assert.equal(target.projectId, projectId);
+              assert.deepEqual(target.modelSelection, modelSelection);
+              return allowed;
+            }),
+        }),
+      );
+    for (const [actor, allowed] of [
+      ["device-b", true],
+      [device, false],
+    ] as const) {
+      const outcome = yield* dispatchAs(actor, allowed).pipe(Effect.result);
+      assert.equal(outcome._tag, "Failure");
+      const queued = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (entry) => entry.status === "queued",
+      );
+      assert.equal(queued?.queueHeld, true);
+    }
+    const accepted = yield* dispatchAs(device, true);
+    const receipt = yield* dispatchAs(device, false);
+    assert.equal(receipt.replayed, true);
+    assert.equal(receipt.sequence, accepted.sequence);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("retries workspace preparation only for the device's authorized root run", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:device-preparation");
+    const device = "device-a";
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-device-preparation-thread"),
+      threadId,
+      projectId: ProjectId.make("project:device-preparation"),
+      title: "Device preparation",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("prepare-device-run"),
+      threadId,
+      messageId: DeviceExecution.messageIdForDevice(device, "preparation"),
+      text: "Prepare the workspace",
+      attachments: [],
+      modelSelection,
+      dispatchMode: { type: "defer_start", workspaceStrategy: { type: "root" } },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const [run] = (yield* projections.getThreadRecords(threadId, ["runs"])).runs;
+    assert.ok(run);
+    yield* orchestrator.dispatch({
+      type: "prepared-run.fail",
+      commandId: CommandId.make("fail-device-preparation"),
+      threadId,
+      runId: run.id,
+      failure: {
+        class: "validation_error",
+        message: "Synthetic preparation failure",
+        code: null,
+        retryable: false,
+      },
+    });
+    const retry = {
+      type: "prepared-run.retry",
+      commandId: CommandId.make("retry-device-preparation"),
+      threadId,
+      runId: run.id,
+    } as const;
+    const dispatchAs = (actor: string, allowed: boolean) =>
+      orchestrator.dispatch(retry).pipe(
+        Effect.provideService(DeviceExecution.RunControl, {
+          device: actor,
+          mayExecute: () => Effect.succeed(allowed),
+        }),
+      );
+    assert.equal((yield* Effect.result(dispatchAs("device-b", true)))._tag, "Failure");
+    assert.equal((yield* Effect.result(dispatchAs(device, false)))._tag, "Failure");
+    yield* dispatchAs(device, true);
+    assert.equal(
+      (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]?.status,
+      "preparing",
+    );
   }).pipe(Effect.provide(layerTest)),
 );

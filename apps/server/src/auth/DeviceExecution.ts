@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -43,6 +44,16 @@ export function deviceForMessage(messageId: MessageId | undefined): string | und
   if (typeof messageId !== "string" || !messageId.startsWith(messagePrefix)) return undefined;
   return messageId.slice(messagePrefix.length).split(":", 1)[0] ?? "";
 }
+
+export interface DeviceRunControl {
+  readonly device: string;
+  readonly mayExecute: (target: Omit<ExecutionTarget, "device">) => Effect.Effect<boolean>;
+}
+
+/** Supplied by the authenticated device RPC handler, never by a command payload. */
+export const RunControl = Context.Reference<DeviceRunControl | null>("t3/auth/DeviceRunControl", {
+  defaultValue: () => null,
+});
 
 type ExecutionTarget = {
   readonly device: string;

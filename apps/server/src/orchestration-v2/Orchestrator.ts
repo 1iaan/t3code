@@ -108,6 +108,7 @@ import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
 import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
+import * as DeviceExecution from "../auth/DeviceExecution.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
@@ -13855,6 +13856,86 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+  const authorizeDeviceRunControl = Effect.fn("Orchestrator.authorizeDeviceRunControl")(function* (
+    command: DispatchCommand,
+  ) {
+    const control = yield* DeviceExecution.RunControl;
+    if (control === null) return;
+    const resumeSource =
+      command.type === "message.dispatch" ? command.manualContinuationOfRunId : undefined;
+    const targetRunId =
+      command.type === "queued-run.start" ||
+      command.type === "run.interrupt" ||
+      command.type === "prepared-run.retry"
+        ? command.runId
+        : resumeSource;
+    // Both queue controls release the hold on the entire queue.
+    const affectsQueue =
+      command.type === "queue.resume" ||
+      command.type === "queued-run.start" ||
+      (command.type === "run.interrupt" && command.holdQueue === true);
+    if (!affectsQueue && targetRunId === undefined) return;
+
+    const denied = () =>
+      new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Workspace or model access denied.",
+      });
+    const { thread, runs } = yield* loadProjectionForCommand(
+      command,
+      ["runs"],
+      affectsQueue
+        ? { runStatuses: ["queued", "preparing", "starting", "running", "waiting"] }
+        : { runIds: targetRunId === undefined ? [] : [targetRunId] },
+    );
+    const target = runs.find((run) => run.id === targetRunId);
+    if (thread.worktreePath !== null || (targetRunId !== undefined && target === undefined))
+      return yield* denied();
+    if (
+      command.type === "prepared-run.retry" &&
+      (target?.workspacePreparation?.type !== "root" ||
+        target.workspacePreparation.branch !== undefined)
+    )
+      return yield* denied();
+    if (
+      command.type === "message.dispatch" &&
+      target !== undefined &&
+      (target.modelSelection.instanceId !== command.modelSelection?.instanceId ||
+        target.modelSelection.model !== command.modelSelection.model)
+    )
+      return yield* denied();
+
+    const affected = runs.filter(
+      (run) => run.id === targetRunId || (affectsQueue && run.status === "queued"),
+    );
+    if (affected.length === 0) return yield* denied();
+    const queuedMessageIds = affectsQueue
+      ? affected.filter((run) => run.status === "queued").map((run) => run.userMessageId)
+      : [];
+    const { messages } =
+      queuedMessageIds.length > 0
+        ? yield* loadProjectionForCommand(command, ["messages"], {
+            messageIds: queuedMessageIds,
+            messageRoles: ["user"],
+          })
+        : { messages: [] };
+    for (const run of affected) {
+      const modelSelection =
+        run.status === "queued"
+          ? queuedRunModelSelection({ thread, messages }, run)
+          : run.modelSelection;
+      if (
+        DeviceExecution.deviceForMessage(run.userMessageId) !== control.device ||
+        !(yield* control.mayExecute({
+          projectId: thread.projectId,
+          modelSelection,
+        }))
+      )
+        return yield* denied();
+    }
+  });
+
   const preparedRunState = (
     command: Extract<
       OrchestrationV2Command,
@@ -18117,7 +18198,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
       ),
     );
-    if (command.type === "queue.resume" || command.type === "queued-run.start") {
+    // A replayed device receipt acknowledges the earlier command without starting new work.
+    if (
+      (command.type === "queue.resume" || command.type === "queued-run.start") &&
+      (yield* DeviceExecution.RunControl) === null
+    ) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
           userStarted: true,
@@ -18162,6 +18247,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
+    yield* authorizeDeviceRunControl(command);
 
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
