@@ -143,6 +143,38 @@ describe("RPC scope middleware", () => {
       expect(handled).toEqual([]);
     }),
   );
+  it.effect("reports device policy restrictions when the device has the required scopes", () =>
+    Effect.gen(function* () {
+      let handled = false;
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
+            group.toLayerHandler(WS_METHODS.serverRetryResourceTelemetry, () =>
+              Effect.sync(() => {
+                handled = true;
+              }).pipe(Effect.andThen(Effect.never)),
+            ),
+            RpcAuthorization.layer(
+              [AuthOrchestrationReadScope, AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope],
+              undefined,
+              true,
+            ),
+          ),
+        ),
+      );
+
+      expect(yield* client[WS_METHODS.serverProbe]({})).toEqual({});
+      expect(
+        yield* client[WS_METHODS.serverRetryResourceTelemetry]({}).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        message:
+          "This operation is unavailable to this paired device under the device resource policy.",
+      });
+      expect(handled).toBe(false);
+    }),
+  );
 });
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>

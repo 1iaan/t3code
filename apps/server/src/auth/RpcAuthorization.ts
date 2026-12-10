@@ -410,11 +410,19 @@ export const layer = (
   resourceDevice = false,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
-    if (resourceDevice && !resourceMethods.has(rpc._tag))
-      return Effect.fail(rpcAuthorizationError(AuthOrchestrationReadScope));
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    if (resourceDevice && !resourceMethods.has(rpc._tag)) {
+      const { requiredScope } = authScopeRequiredResponse(requiredScopeForRpcMethod(rpc._tag));
+      return Effect.fail(
+        new EnvironmentAuthorizationError({
+          message:
+            "This operation is unavailable to this paired device under the device resource policy.",
+          requiredScope,
+        }),
+      );
+    }
     return onAuthorized === undefined
       ? effect
       : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));

@@ -2616,6 +2616,7 @@ export const layerWsRpc = (
           issues: [],
           providers,
           availableEditors: [],
+          newProjectsRoot: managedFolders.namedProjectsRoot,
           observability: {
             logsDirectoryPath: "/",
             localTracingEnabled: false,
