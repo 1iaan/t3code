@@ -98,6 +98,7 @@ import {
   type ProjectFileFailure,
   type ProjectFileOperation,
   type ProjectMutation,
+  ProjectId,
   ProjectListEntriesError,
   ProjectReadFileError,
   ProjectSearchContentsError,
@@ -302,6 +303,7 @@ import {
   mayReadThread,
   mayReadWorkspaceRoot,
   visibleProviders,
+  workspaceIds,
   resourceDeviceSubject,
 } from "./auth/DeviceResources.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
@@ -2734,6 +2736,10 @@ export const layerWsRpc = (
 
       const resolveSearchThreadInput = Effect.fn("ws.orchestrationV2.resolveSearchThreadInput")(
         function* (input: OrchestrationV2SearchThreadInput) {
+          if (restricted) {
+            yield* checkThreadRead(input.threadId);
+            return { ...input, skills: [] };
+          }
           if (input.skills !== undefined) return input;
           const records = yield* threadManagement
             .getThreadRecords(input.threadId, [])
@@ -2885,32 +2891,58 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.searchThread]: (input) =>
           resolveSearchThreadInput(input).pipe(
             Effect.flatMap((resolved) => threadManagement.searchThread(resolved)),
+            Effect.tap(() => checkThreadRead(input.threadId)),
             Effect.mapError((cause) => new OrchestrationV2SearchThreadError({ cause })),
           ),
         [ORCHESTRATION_V2_WS_METHODS.searchThreadStream]: (input) =>
           Stream.unwrap(
             resolveSearchThreadInput(input).pipe(
-              Effect.map((resolved) => threadManagement.searchThreadStream(resolved)),
+              Effect.map((resolved) => {
+                const stream = threadManagement.searchThreadStream(resolved);
+                return restricted
+                  ? stream.pipe(
+                      Stream.mapEffect((item) =>
+                        checkThreadRead(input.threadId).pipe(Effect.as(item)),
+                      ),
+                    )
+                  : stream;
+              }),
             ),
           ).pipe(Stream.mapError((cause) => new OrchestrationV2SearchThreadError({ cause }))),
-        [ORCHESTRATION_V2_WS_METHODS.searchThreads]: (input) =>
-          ThreadSearch.searchThreadsWithOlderSettledRows({
-            request: input,
-            search: threadSearch.search,
-            searchOlderSettled: threadSearch.searchOlderSettled,
-            sql,
-            readThreads: (threadIds) =>
-              threadManagement.readShellSnapshot({ location: "active", threadIds }),
-            latestSequence: applicationEvents.latestApplicationSequence,
-          }).pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestrationSearchThreadsError({
-                  message: "Failed to search threads",
-                  cause,
-                }),
-            ),
+        [ORCHESTRATION_V2_WS_METHODS.searchThreads]: Effect.fn("ws.searchThreads")(
+          function* (input) {
+            const allowed = restricted ? yield* workspaceIds(currentSessionId) : undefined;
+            const projectIds =
+              allowed === undefined
+                ? input.projectIds
+                : (input.projectIds?.filter((id) => allowed.has(id)) ??
+                  [...allowed].map((id) => ProjectId.make(id)));
+            const found = yield* ThreadSearch.searchThreadsWithOlderSettledRows({
+              request: projectIds === undefined ? input : { ...input, projectIds },
+              search: threadSearch.search,
+              searchOlderSettled: threadSearch.searchOlderSettled,
+              sql,
+              readThreads: (threadIds) =>
+                threadManagement.readShellSnapshot({ location: "active", threadIds }),
+              latestSequence: applicationEvents.latestApplicationSequence,
+            });
+            if (!restricted) return found;
+            const matches = yield* Effect.filter(found.matches, ({ threadId }) =>
+              mayReadThread(currentSessionId, threadId),
+            );
+            const threads = yield* Effect.filter(found.threads ?? [], ({ id }) =>
+              mayReadThread(currentSessionId, id),
+            );
+            return { ...found, matches, threads };
+          },
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationSearchThreadsError({
+                message: "Failed to search threads",
+                cause,
+              }),
           ),
+        ),
         [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (input) =>
           getOrchestrationV2ArchivedShellSnapshot(input),
         [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input) =>

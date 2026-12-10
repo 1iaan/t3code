@@ -5,6 +5,7 @@ import {
   type EnvironmentSessionPrincipalShape,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -13,6 +14,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 type Principal = Pick<EnvironmentSessionPrincipalShape, "sessionId" | "subject" | "scopes">;
 
 export const resourceDeviceSubject = "resource-paired-device";
+export const legacyPairedSubject = "one-time-token";
+export const resourceMode = Config.Boolean("T3CODE_DEVICE_RESOURCE_ACL").pipe(
+  Config.withDefault(false),
+);
 
 export const isAdministrator = (principal: Principal) =>
   principal.scopes.has(AuthAccessWriteScope) &&
@@ -72,12 +77,13 @@ export const read = Effect.fn("DeviceResources.read")(function* (principal: Prin
     ORDER BY r.kind, r.provider_instance_id, name, r.id
   `;
   const canManage = (owner: string | null) => admin || owner === principal.sessionId;
+  const legacyPairs = yield* resourceMode.pipe(Effect.orElseSucceed(() => false));
   const devices =
     admin || rows.some((row) => canManage(row.owner))
       ? yield* sql<{ id: string; label: string }>`
         SELECT session_id AS id, COALESCE(client_label, client_browser, client_device_type) AS label
         FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > ${now}
-          AND subject = ${resourceDeviceSubject} ORDER BY label, id
+          AND (subject = ${resourceDeviceSubject} OR (${Number(legacyPairs)} = 1 AND subject = ${legacyPairedSubject})) ORDER BY label, id
       `
       : [];
   return {
@@ -114,8 +120,10 @@ export const change = Effect.fn("DeviceResources.change")(function* (
         WHERE id = ${input.key} AND kind = 'model' RETURNING id`;
         return rows.length === 1;
       }
+      const legacyPairs = yield* resourceMode.pipe(Effect.orElseSucceed(() => false));
       const target = yield* sql`SELECT 1 FROM auth_sessions WHERE session_id = ${input.device}
-      AND subject = ${resourceDeviceSubject} AND revoked_at IS NULL AND expires_at > ${now}`;
+      AND (subject = ${resourceDeviceSubject} OR (${Number(legacyPairs)} = 1 AND subject = ${legacyPairedSubject}))
+      AND revoked_at IS NULL AND expires_at > ${now}`;
       if (!target.length) return false;
       if (input.enabled) {
         yield* sql`INSERT INTO auth_resource_grants (session_id, resource_key)

@@ -2,6 +2,8 @@ import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthAdministrativeClientScopes, connectDeviceVerificationCode } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -80,6 +82,53 @@ const requestMetadata = {
 it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
   "EnvironmentAuth.layer",
   (it) => {
+    it.effect(
+      "constrains legacy paired sessions and refuses unenrolled credentials in resource mode",
+      () =>
+        Effect.gen(function* () {
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const legacy = yield* sessions.issue({
+            subject: DeviceResources.legacyPairedSubject,
+            method: "bearer-access-token",
+          });
+          const unenrolled = yield* sessions.issue({
+            subject: "cli-issued-session",
+            method: "bearer-access-token",
+          });
+          const request = (token: string, path: string) =>
+            HttpServerRequest.fromWeb(
+              new Request(`http://localhost:${TEST_SERVER_PORT}${path}`, {
+                headers: { authorization: `Bearer ${token}` },
+              }),
+            );
+          const principal = yield* auth.authenticateHttpRequest(
+            request(legacy.token, "/api/auth/resources"),
+          );
+          expect(principal.sessionId).toEqual(legacy.sessionId);
+          expect(principal.subject).toBe(DeviceResources.resourceDeviceSubject);
+          expect(
+            (yield* auth
+              .authenticateHttpRequest(request(legacy.token, "/api/auth/clients"))
+              .pipe(Effect.flip))._tag,
+          ).toBe("ServerAuthInvalidCredentialError");
+          expect(
+            (yield* auth
+              .authenticateHttpRequest(request(unenrolled.token, "/api/projects"))
+              .pipe(Effect.flip))._tag,
+          ).toBe("ServerAuthInvalidCredentialError");
+        }).pipe(
+          Effect.provide(
+            layerEnvironmentAuth().pipe(
+              Layer.provide(
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({ env: { T3CODE_DEVICE_RESOURCE_ACL: "true" } }),
+                ),
+              ),
+            ),
+          ),
+        ),
+    );
     it.effect("binds a saved model selection to exactly one session and provider instance", () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;

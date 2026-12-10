@@ -798,7 +798,7 @@ export const layerAssetRoute = HttpRouter.add(
       },
     ).pipe(
       Effect.map((response) => {
-        if (!asset.deviceAccess) return response;
+        if (!("deviceAccess" in asset) || !asset.deviceAccess) return response;
         const privateResponse = HttpServerResponse.setHeader(
           response,
           "cache-control",

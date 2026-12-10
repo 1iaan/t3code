@@ -14,7 +14,7 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerSettings from "../serverSettings.ts";
-import { resourceDeviceSubject } from "./DeviceResources.ts";
+import { legacyPairedSubject, resourceDeviceSubject } from "./DeviceResources.ts";
 
 const messagePrefix = "device-resource:";
 
@@ -37,7 +37,7 @@ const hasGrants = Effect.fn("DeviceExecution.hasGrants")(function* (input: Execu
   const now = DateTime.formatIso(yield* DateTime.now);
   const rows = yield* sql<{ count: number }>`
     SELECT count(*) AS count FROM auth_resources r JOIN auth_sessions s ON s.session_id = ${input.device}
-    WHERE s.subject = ${resourceDeviceSubject} AND s.revoked_at IS NULL AND s.expires_at > ${now}
+    WHERE s.subject IN (${resourceDeviceSubject}, ${legacyPairedSubject}) AND s.revoked_at IS NULL AND s.expires_at > ${now}
       AND EXISTS (SELECT 1 FROM json_each(s.scopes) WHERE value = ${AuthOrchestrationOperateScope})
       AND ((r.kind = 'workspace' AND r.resource_id = ${input.projectId} AND EXISTS (
           SELECT 1 FROM projection_projects p WHERE p.project_id = r.resource_id AND p.deleted_at IS NULL

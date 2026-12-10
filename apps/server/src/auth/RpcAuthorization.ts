@@ -394,6 +394,9 @@ const resourceMethods = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  ORCHESTRATION_V2_WS_METHODS.searchThread,
+  ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
+  ORCHESTRATION_V2_WS_METHODS.searchThreads,
 ]);
 
 export const layer = (

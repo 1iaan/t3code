@@ -30,8 +30,12 @@ import {
 } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
-import { resourceDeviceSubject } from "./DeviceResources.ts";
-import * as Config from "effect/Config";
+import {
+  isAdministrator,
+  legacyPairedSubject,
+  resourceDeviceSubject,
+  resourceMode,
+} from "./DeviceResources.ts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -99,7 +103,7 @@ const PEER_LINK_RENEWAL_STEP = Duration.days(1);
 // the device stays signed in while used. One idle for the whole window pairs again.
 const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
 const RENEWABLE_SESSION_WINDOW = Duration.days(30);
-const PAIRING_LINK_SUBJECT = "one-time-token";
+const PAIRING_LINK_SUBJECT = legacyPairedSubject;
 
 export interface McpClientSession {
   readonly sessionId: AuthSessionId;
@@ -864,9 +868,23 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const devAuth = resolveReusableDevAuth(config);
-  const resourcePairing = yield* Config.Boolean("T3CODE_DEVICE_RESOURCE_ACL").pipe(
-    Config.withDefault(false),
-  );
+  const resourcePairing = yield* resourceMode;
+  const subjectForSession = (
+    session: Pick<AuthenticatedSession, "scopes" | "sessionId" | "subject">,
+  ): Effect.Effect<string, ServerAuthInvalidCredentialError> => {
+    if (!resourcePairing || session.subject === resourceDeviceSubject) {
+      return Effect.succeed(session.subject);
+    }
+    if (session.subject === legacyPairedSubject) return Effect.succeed(resourceDeviceSubject);
+    if (isAdministrator({ ...session, scopes: new Set(session.scopes) })) {
+      return Effect.succeed(session.subject);
+    }
+    return Effect.fail(
+      new ServerAuthInvalidCredentialError({
+        diagnostic: "This session is not enrolled for device resource access.",
+      }),
+    );
+  };
 
   const authenticateToken = (
     token: string,
@@ -886,14 +904,20 @@ export const make = Effect.gen(function* () {
       ),
       mapSessionVerificationErrors,
       Effect.flatMap(rejectMcpClientAudience),
-      Effect.map((session) => ({
-        sessionId: session.sessionId,
-        subject: session.subject,
-        method: session.method,
-        scopes: session.scopes,
-        ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
-        ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-      })),
+      Effect.flatMap((session) =>
+        subjectForSession(session).pipe(
+          Effect.map((subject) => ({
+            sessionId: session.sessionId,
+            subject,
+            method: session.method,
+            scopes: session.scopes,
+            ...(session.proofKeyThumbprint
+              ? { proofKeyThumbprint: session.proofKeyThumbprint }
+              : {}),
+            ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+          })),
+        ),
+      ),
     );
 
   const resolveRequestCredential = (request: HttpServerRequest.HttpServerRequest) => {
@@ -1676,7 +1700,8 @@ export const make = Effect.gen(function* () {
           const session = yield* sessions
             .verifyWebSocketToken(websocketTicket)
             .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
-          if (session.subject === resourceDeviceSubject && use !== "rpc")
+          const subject = yield* subjectForSession(session);
+          if (subject === resourceDeviceSubject && use !== "rpc")
             return yield* new ServerAuthInvalidCredentialError({
               diagnostic: "Resource access denied.",
             });
@@ -1708,7 +1733,7 @@ export const make = Effect.gen(function* () {
           }
           return {
             sessionId: session.sessionId,
-            subject: session.subject,
+            subject,
             method: session.method,
             scopes: session.scopes,
             ...(session.proofKeyThumbprint
@@ -1752,6 +1777,12 @@ export const make = Effect.gen(function* () {
   });
 
   const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
+    if (resourcePairing)
+      return Effect.fail(
+        new ServerAuthInvalidCredentialError({
+          diagnostic: "This environment requires a paired device.",
+        }),
+      );
     const token = parseBearerToken(request);
     if (token === null) return Effect.fail(new ServerAuthMissingCredentialError({}));
     return sessions.verify(token).pipe(
