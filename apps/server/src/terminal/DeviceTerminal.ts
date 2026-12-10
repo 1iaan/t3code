@@ -1,12 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - terminal identifiers are derived in the Node backend.
-import { createHash } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 
 const prefix = "device-terminal:";
 
 export const isDeviceTerminal = (terminalId: string) => terminalId.startsWith(prefix);
 
 export const terminalIdForDevice = (sessionId: string, terminalId: string) =>
-  `${prefix}${sessionId}:${createHash("sha256").update(terminalId).digest("hex")}`;
+  `${prefix}${sessionId}:${NodeCrypto.createHash("sha256").update(terminalId).digest("hex")}`;
 
 export function workspaceShellArgs(workspace: string): string[] {
   return [

@@ -22,6 +22,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
+import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -107,6 +108,8 @@ const THREAD_ERRORS: ReadonlySet<string> = new Set([
 export function threadErrorText(error: string, resolve: M = mFallback): string {
   return THREAD_ERRORS.has(error) ? resolve(error) : error;
 }
+
+const isThreadProjectionError = Schema.is(OrchestrationV2GetThreadProjectionError);
 
 function formatThreadError(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
@@ -1625,7 +1628,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           const accessRevoked = cause.reasons.some(
             (reason) =>
               reason._tag === "Fail" &&
-              reason.error instanceof OrchestrationV2GetThreadProjectionError &&
+              isThreadProjectionError(reason.error) &&
               reason.error.reason === "workspace_access_denied",
           );
           if (accessRevoked) {
