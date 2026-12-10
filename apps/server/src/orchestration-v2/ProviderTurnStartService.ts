@@ -735,6 +735,7 @@ export const layer: Layer.Layer<
               Effect.provideService(SqlClient.SqlClient, sql),
               Effect.provideService(ServerSettings.ServerSettingsService, settings),
               Effect.provideService(Path.Path, path),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.orElseSucceed(() => false),
             );
       if (!(yield* mayExecute)) {
@@ -1215,6 +1216,26 @@ export const layer: Layer.Layer<
         return;
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
+      if (device !== undefined) {
+        const [workspace] = yield* sql<{ root: string }>`
+          SELECT workspace_root AS root FROM projection_projects
+          WHERE project_id = ${projection.thread.projectId} AND deleted_at IS NULL
+        `;
+        const cwd = resolvedRuntimePolicy.cwd;
+        const matchesWorkspace =
+          workspace &&
+          cwd !== null &&
+          (yield* Effect.all([fileSystem.realPath(workspace.root), fileSystem.realPath(cwd)]).pipe(
+            Effect.map(([root, workingDirectory]) => root === workingDirectory),
+            Effect.orElseSucceed(() => false),
+          ));
+        if (!matchesWorkspace || resolvedRuntimePolicy.workspace?.extraRoots.length) {
+          return yield* new ProviderTurnStartError({
+            runId,
+            cause: "The working directory is outside the authorized workspace.",
+          });
+        }
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,

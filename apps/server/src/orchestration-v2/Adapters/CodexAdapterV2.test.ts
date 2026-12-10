@@ -235,6 +235,26 @@ describe("CodexAdapterV2 runtime policy", () => {
     }),
   );
 
+  it.effect("keeps the device workspace sandbox when a turn asks for full access", () =>
+    Effect.gen(function* () {
+      const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId: "device-workspace",
+        codexInput: [{ type: "text", text: "test" }],
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/work/current",
+          sandboxPolicy: { type: "dangerFullAccess" },
+          approvalPolicy: "on-request",
+        },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        deviceSandbox: true,
+      });
+      assert.equal(params.approvalPolicy, "never");
+      assert.equal(params.sandboxPolicy, undefined);
+    }),
+  );
+
   it.effect("grants a multi-folder thread's other folders only to a writable sandbox", () =>
     Effect.gen(function* () {
       const workspace = {

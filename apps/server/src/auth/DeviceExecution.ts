@@ -10,10 +10,13 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { usesDeviceCodexSandbox } from "../provider/DeviceCodexSandbox.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
   codexTestEnabled,
   legacyPairedSubject,
@@ -97,22 +100,48 @@ export const mayExecute = Effect.fn("DeviceExecution.mayExecute")(function* (
   input: ExecutionTarget,
 ) {
   if (!(yield* hasGrants(input))) return false;
-  // Replay in device mode consumes bundled fixtures and makes no client-side tool requests.
+  const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
+  const instance = settings.providerInstances[input.modelSelection.instanceId];
+  if (instance === undefined || instance.enabled === false) return false;
+  const config = instance.config as Readonly<Record<string, unknown>> | undefined;
+  if (instance.driver === "codex") {
+    if (!(yield* usesDeviceCodexSandbox(input.modelSelection.instanceId))) return false;
+    if (config?.setupMode === "managed") return false;
+    const sql = yield* SqlClient.SqlClient;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const projects = yield* sql<{ id: string; root: string }>`
+      SELECT project_id AS id, workspace_root AS root FROM projection_projects WHERE deleted_at IS NULL
+    `;
+    const current = projects.find(({ id }) => id === input.projectId);
+    if (current === undefined) return false;
+    const root = yield* fs.realPath(current.root);
+    const overlap = yield* Effect.findFirst(projects, ({ id, root: otherRoot }) =>
+      id === current.id
+        ? Effect.succeed(false)
+        : fs.realPath(otherRoot).pipe(
+            Effect.orElseSucceed(() => path.resolve(otherRoot)),
+            Effect.map(
+              (other) => isWithinRoot(path, root, other) || isWithinRoot(path, other, root),
+            ),
+          ),
+    );
+    return overlap._tag === "None";
+  }
+  // Device Replay consumes bundled fixtures and makes no client-side tool requests.
+  if (instance.driver !== "acpRegistry") return false;
   const replay = yield* Config.Boolean("T3CODE_DEVICE_RESOURCE_REPLAY").pipe(
     Config.withDefault(false),
   );
   if (!replay) return false;
-  const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
-  const instance = settings.providerInstances[input.modelSelection.instanceId];
-  if (instance?.driver !== "acpRegistry") return false;
-  const config = instance.config as Record<string, unknown>;
+
   const node = yield* HostProcess.ExecutablePath;
   const script = yield* (yield* Path.Path).fromFileUrl(
     new URL("../../scripts/dev-replay-agent.ts", import.meta.url),
   );
-  const args = config.commandArgs;
+  const args = config?.commandArgs;
   return (
-    config.source === "local" &&
+    config?.source === "local" &&
     config.commandPath === node &&
     Array.isArray(args) &&
     args.length === 2 &&
