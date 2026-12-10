@@ -48,6 +48,7 @@ import { makeKeyedCoalescingWorker } from "@t3tools/shared/KeyedCoalescingWorker
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+import { isDeviceTerminal, workspaceShellArgs } from "./DeviceTerminal.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution, mergePathEntries } from "@t3tools/shared/shell";
 
@@ -3326,6 +3327,23 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     yield* evictInactiveSessionsIfNeeded();
   });
 
+  const spawnWorkspaceShell = Effect.fn("terminal.spawnWorkspaceShell")(function* (
+    session: TerminalSessionState,
+  ) {
+    if (platform !== "linux") {
+      return yield* new PtyAdapter.PtySpawnError({ adapter: "terminal-manager" });
+    }
+    const process = yield* options.ptyAdapter.spawn({
+      shell: "/usr/bin/bwrap",
+      args: workspaceShellArgs(session.cwd),
+      cwd: session.cwd,
+      cols: session.cols,
+      rows: session.rows,
+      env: {},
+    });
+    return { process, shell: "/bin/sh", shellLabel: "sh" };
+  });
+
   const trySpawn = Effect.fn("terminal.trySpawn")(function* (
     shellCandidates: ReadonlyArray<ShellCandidate>,
     spawnEnv: NodeJS.ProcessEnv,
@@ -3476,58 +3494,62 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       increment(terminalSessionsTotal, { lifecycle: eventType }).pipe(
         Effect.andThen(
           Effect.gen(function* () {
-            const shellCandidates = yield* resolveShellCandidates(
-              shellResolver,
-              platform,
-              baseEnv,
-              session.runtimeEnv?.T3CODE_TERMINAL_SHELL ?? baseEnv.T3CODE_TERMINAL_SHELL,
-            ).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              withShellPreparationTimeout,
-            );
-            const terminalEnv = createTerminalSpawnEnv(
-              baseEnv,
-              session.runtimeEnv,
-              session.runtimeUnsetEnv,
-              platform,
-              yield* HostProcess.HomeDirectory,
-              session.threadId,
-            );
-            // Append managed install directories so agent commands resolve without shadowing user/system tools.
-            if (
-              options.managedBinaryCacheDir !== undefined &&
-              options.managedBinaryToolsDir !== undefined
-            ) {
-              const managedDirectories = yield* acpRegistryManagedBinaryDirectories({
-                cacheDir: options.managedBinaryCacheDir,
-                toolsDir: options.managedBinaryToolsDir,
-                platform,
-                architecture,
-              }).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
-                withShellPreparationTimeout,
-                Effect.catchTags({ TimeoutError: () => Effect.succeed([]) }),
-              );
-              if (managedDirectories.length > 0) {
-                const delimiter = platform === "win32" ? ";" : ":";
-                const pathKey =
-                  platform === "win32"
-                    ? (Object.keys(terminalEnv).find(
-                        (candidate) => candidate.toLowerCase() === "path",
-                      ) ?? "PATH")
-                    : "PATH";
-                const merged = mergePathEntries(
-                  terminalEnv[pathKey],
-                  managedDirectories.join(delimiter),
-                  platform,
-                );
-                if (merged !== undefined) {
-                  terminalEnv[pathKey] = merged;
-                }
-              }
-            }
-            const spawnResult = yield* trySpawn(shellCandidates, terminalEnv, session);
+            const spawnResult = isDeviceTerminal(session.terminalId)
+              ? yield* spawnWorkspaceShell(session)
+              : yield* Effect.gen(function* () {
+                  const shellCandidates = yield* resolveShellCandidates(
+                    shellResolver,
+                    platform,
+                    baseEnv,
+                    session.runtimeEnv?.T3CODE_TERMINAL_SHELL ?? baseEnv.T3CODE_TERMINAL_SHELL,
+                  ).pipe(
+                    Effect.provideService(FileSystem.FileSystem, fileSystem),
+                    withShellPreparationTimeout,
+                  );
+                  const terminalEnv = createTerminalSpawnEnv(
+                    baseEnv,
+                    session.runtimeEnv,
+                    session.runtimeUnsetEnv,
+                    platform,
+                    yield* HostProcess.HomeDirectory,
+                    session.threadId,
+                  );
+                  // Append managed install directories so agent commands resolve without shadowing user/system tools.
+                  if (
+                    options.managedBinaryCacheDir !== undefined &&
+                    options.managedBinaryToolsDir !== undefined
+                  ) {
+                    const managedDirectories = yield* acpRegistryManagedBinaryDirectories({
+                      cacheDir: options.managedBinaryCacheDir,
+                      toolsDir: options.managedBinaryToolsDir,
+                      platform,
+                      architecture,
+                    }).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fileSystem),
+                      Effect.provideService(Path.Path, path),
+                      withShellPreparationTimeout,
+                      Effect.catchTags({ TimeoutError: () => Effect.succeed([]) }),
+                    );
+                    if (managedDirectories.length > 0) {
+                      const delimiter = platform === "win32" ? ";" : ":";
+                      const pathKey =
+                        platform === "win32"
+                          ? (Object.keys(terminalEnv).find(
+                              (candidate) => candidate.toLowerCase() === "path",
+                            ) ?? "PATH")
+                          : "PATH";
+                      const merged = mergePathEntries(
+                        terminalEnv[pathKey],
+                        managedDirectories.join(delimiter),
+                        platform,
+                      );
+                      if (merged !== undefined) {
+                        terminalEnv[pathKey] = merged;
+                      }
+                    }
+                  }
+                  return yield* trySpawn(shellCandidates, terminalEnv, session);
+                });
             ptyProcess = spawnResult.process;
             startedShell = spawnResult.shellLabel;
 

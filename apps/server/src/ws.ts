@@ -134,6 +134,8 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  TerminalSessionLookupError,
+  type TerminalAttachStreamEvent,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
@@ -246,6 +248,7 @@ import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecr
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
+import { terminalIdForDevice } from "./terminal/DeviceTerminal.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
@@ -2460,6 +2463,69 @@ export const layerWsRpc = (
         );
       };
 
+      const deviceTerminalTarget = Effect.fn("ws.deviceTerminalTarget")(function* <
+        Input extends { readonly threadId: string; readonly terminalId: string },
+      >(input: Input) {
+        yield* checkThreadRead(ThreadId.make(input.threadId)).pipe(
+          Effect.mapError(
+            () =>
+              new TerminalSessionLookupError({
+                threadId: input.threadId,
+                terminalId: input.terminalId,
+              }),
+          ),
+        );
+        return { ...input, terminalId: terminalIdForDevice(currentSessionId, input.terminalId) };
+      });
+
+      const deviceTerminalStream = <E>(
+        input: { readonly threadId: string; readonly terminalId: string },
+        workspaceRoot: string,
+        source: Stream.Stream<TerminalAttachStreamEvent, E>,
+      ) => {
+        const denied = () =>
+          new TerminalSessionLookupError({
+            threadId: input.threadId,
+            terminalId: input.terminalId,
+          });
+        const check = mayReadThread(currentSessionId, input.threadId, workspaceRoot).pipe(
+          Effect.mapError(denied),
+          Effect.filterOrFail((allowed) => allowed, denied),
+        );
+        return source.pipe(
+          Stream.mapEffect(
+            (
+              event,
+            ): Effect.Effect<
+              TerminalAttachStreamEvent,
+              TerminalSessionLookupError,
+              SqlClient.SqlClient
+            > =>
+              check.pipe(
+                Effect.as({
+                  ...event,
+                  ...(event.type === "snapshot" ? {} : { terminalId: input.terminalId }),
+                  ...("snapshot" in event
+                    ? {
+                        snapshot: { ...event.snapshot, terminalId: input.terminalId },
+                      }
+                    : {}),
+                }),
+              ),
+          ),
+          Stream.interruptWhen(Effect.repeat(check, Schedule.spaced("1 second"))),
+          Stream.ensuring(
+            terminalManager
+              .close({
+                threadId: input.threadId,
+                terminalId: terminalIdForDevice(currentSessionId, input.terminalId),
+                deleteHistory: false,
+              })
+              .pipe(Effect.ignore),
+          ),
+        );
+      };
+
       const authorizeDeviceCommand = Effect.fn("ws.authorizeDeviceCommand")(function* (
         command: OrchestrationV2Command,
       ) {
@@ -4595,21 +4661,120 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.terminalAttach]: (input, metadata) =>
-          Stream.unwrap(
-            prepareTerminalLaunch(input).pipe(
-              Effect.map((launch) =>
-                terminalManager
-                  .attachOutputStream(launch.input, terminalViewerId(metadata))
-                  .pipe(Stream.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
+          restricted
+            ? Stream.unwrap(
+                Effect.gen(function* () {
+                  const target = yield* deviceTerminalTarget(input);
+                  const denied = () =>
+                    new TerminalSessionLookupError({
+                      threadId: input.threadId,
+                      terminalId: input.terminalId,
+                    });
+                  const thread = yield* threadManagement
+                    .getThreadShell(ThreadId.make(input.threadId))
+                    .pipe(Effect.mapError(denied));
+                  if (!thread || thread.worktreePath !== null) return yield* denied();
+                  const project = yield* projectService
+                    .getById(thread.projectId)
+                    .pipe(Effect.mapError(denied));
+                  if (Option.isNone(project)) return yield* denied();
+                  const path = yield* Path.Path;
+                  const fileSystem = yield* FileSystem.FileSystem;
+                  const cwd = yield* fileSystem
+                    .realPath(project.value.workspaceRoot)
+                    .pipe(Effect.mapError(denied));
+                  // Never expose a root that encloses T3 data or the server user's home.
+                  const home = yield* HostProcess.HomeDirectory;
+                  const inside = (root: string, file: string) => {
+                    const relative = path.relative(root, file);
+                    return (
+                      relative === "" ||
+                      (relative !== ".." &&
+                        !relative.startsWith(`..${path.sep}`) &&
+                        !path.isAbsolute(relative))
+                    );
+                  };
+                  const protectedRoots = [
+                    config.stateDir,
+                    config.secretsDir,
+                    "/usr",
+                    "/etc",
+                    "/proc",
+                    "/sys",
+                    "/dev",
+                    "/run",
+                    "/var",
+                    "/root",
+                  ];
+                  if (
+                    inside(cwd, home) ||
+                    protectedRoots.some((root) => inside(cwd, root) || inside(root, cwd))
+                  ) {
+                    return yield* denied();
+                  }
+                  const projects = yield* projectStore.listShells({}).pipe(Effect.mapError(denied));
+                  for (const other of projects) {
+                    if (other.id === thread.projectId) continue;
+                    const root = yield* fileSystem
+                      .realPath(other.workspaceRoot)
+                      .pipe(Effect.orElseSucceed(() => path.resolve(other.workspaceRoot)));
+                    if (inside(cwd, root) || inside(root, cwd)) return yield* denied();
+                  }
+                  return deviceTerminalStream(
+                    input,
+                    project.value.workspaceRoot,
+                    terminalManager.attachOutputStream(
+                      {
+                        threadId: target.threadId,
+                        terminalId: target.terminalId,
+                        cwd,
+                        ...(input.cols === undefined ? {} : { cols: input.cols }),
+                        ...(input.rows === undefined ? {} : { rows: input.rows }),
+                      },
+                      terminalViewerId(metadata),
+                    ),
+                  );
+                }),
+              )
+            : Stream.unwrap(
+                prepareTerminalLaunch(input).pipe(
+                  Effect.map((launch) =>
+                    terminalManager
+                      .attachOutputStream(launch.input, terminalViewerId(metadata))
+                      .pipe(
+                        Stream.provideService(TerminalManager.TerminalCwdRecovery, launch.recover),
+                      ),
+                  ),
+                ),
               ),
-            ),
-          ),
         [WS_METHODS.terminalWrite]: (input, metadata) =>
-          terminalManager.write(input, terminalViewerId(metadata)),
+          restricted
+            ? deviceTerminalTarget(input).pipe(
+                Effect.flatMap((target) =>
+                  terminalManager.write(target, terminalViewerId(metadata)),
+                ),
+              )
+            : terminalManager.write(input, terminalViewerId(metadata)),
         [WS_METHODS.terminalResize]: (input, metadata) =>
-          terminalManager.resize(input, terminalViewerId(metadata)),
-        [WS_METHODS.terminalClear]: (input) => terminalManager.clear(input),
-        [WS_METHODS.terminalClose]: (input) => terminalManager.close(input),
+          restricted
+            ? deviceTerminalTarget(input).pipe(
+                Effect.flatMap((target) =>
+                  terminalManager.resize(target, terminalViewerId(metadata)),
+                ),
+              )
+            : terminalManager.resize(input, terminalViewerId(metadata)),
+        [WS_METHODS.terminalClear]: (input) =>
+          restricted
+            ? deviceTerminalTarget(input).pipe(Effect.flatMap(terminalManager.clear))
+            : terminalManager.clear(input),
+        [WS_METHODS.terminalClose]: (input) =>
+          restricted
+            ? input.terminalId === undefined
+              ? Effect.void
+              : deviceTerminalTarget({ ...input, terminalId: input.terminalId }).pipe(
+                  Effect.flatMap(terminalManager.close),
+                )
+            : terminalManager.close(input),
         [WS_METHODS.terminalObserve]: (input) =>
           terminalOutputStream(
             (listener, registerCleanup) =>

@@ -3,6 +3,7 @@ import * as Mime from "effect/http/Mime";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  EnvironmentHttpForbiddenError,
   EnvironmentHttpApi,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
@@ -809,7 +810,7 @@ export const layerAssetRoute = HttpRouter.add(
         const revoked = asset.deviceAccess.pipe(
           Effect.filterOrFail(
             (allowed) => allowed,
-            () => new Error("Attachment access revoked."),
+            () => new EnvironmentHttpForbiddenError({ message: "Attachment access revoked." }),
           ),
           Effect.repeat(Schedule.spaced("1 second")),
         );

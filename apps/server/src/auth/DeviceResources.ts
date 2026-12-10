@@ -183,10 +183,11 @@ export const workspaceIds = Effect.fn("DeviceResources.workspaceIds")(function* 
   return new Set(rows.map((row) => row.id));
 });
 
-export const mayReadThread = (sessionId: string, threadId: string) =>
-  accessibleResources(sessionId, "workspace", { threadId }).pipe(
-    Effect.map((rows) => rows.length > 0),
-  );
+export const mayReadThread = (sessionId: string, threadId: string, workspaceRoot?: string) =>
+  accessibleResources(sessionId, "workspace", {
+    threadId,
+    ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+  }).pipe(Effect.map((rows) => rows.length > 0));
 
 export const mayReadWorkspaceRoot = (sessionId: string, workspaceRoot: string) =>
   accessibleResources(sessionId, "workspace", { workspaceRoot }).pipe(

@@ -2039,7 +2039,12 @@ export const layer: Layer.Layer<
         const checkExecutionAccess = input.hasExecutionAccess?.pipe(
           Effect.filterOrFail(
             (allowed) => allowed,
-            () => new Error("Workspace or model access revoked."),
+            () =>
+              new RunExecutionStartError({
+                commandId: input.commandId,
+                runId: input.run.id,
+                cause: "Workspace or model access revoked.",
+              }),
           ),
         );
         const providerEvents =
@@ -2405,7 +2410,12 @@ export const layer: Layer.Layer<
           input.mayBeginExecution?.pipe(
             Effect.filterOrFail(
               (allowed) => allowed,
-              () => new Error("Administrator Codex testing is disabled."),
+              () =>
+                new RunExecutionStartError({
+                  commandId: input.commandId,
+                  runId: input.run.id,
+                  cause: "Administrator Codex testing is disabled.",
+                }),
             ),
           ) ??
           Effect.void;
