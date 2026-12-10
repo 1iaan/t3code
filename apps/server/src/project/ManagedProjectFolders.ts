@@ -454,7 +454,14 @@ const make = Effect.gen(function* () {
     yield* git.execute({
       operation: "ManagedProjectFolders.init",
       cwd,
-      args: ["init", `--initial-branch=${branch}`],
+      args: ["init"],
+      timeoutMs: 10_000,
+    });
+    // The repository is empty. Set its first branch on Git versions before --initial-branch.
+    yield* git.execute({
+      operation: "ManagedProjectFolders.setInitialBranch",
+      cwd,
+      args: ["symbolic-ref", "HEAD", `refs/heads/${branch}`],
       timeoutMs: 10_000,
     });
     yield* fileSystem.writeFileString(path.join(cwd, "README.md"), namedProjectReadme(name));
