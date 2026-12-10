@@ -717,9 +717,16 @@ export const layer: Layer.Layer<
       }
       captureStartingRun(run);
       const device = DeviceExecution.deviceForMessage(run.userMessageId);
+      const mayStartProvider = DeviceExecution.mayStartCodexTest(
+        run.modelSelection?.instanceId,
+      ).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.provideService(ServerSettings.ServerSettingsService, settings),
+        Effect.orElseSucceed(() => false),
+      );
       const mayExecute =
         device === undefined
-          ? Effect.succeed(true)
+          ? mayStartProvider
           : DeviceExecution.mayExecute({
               device,
               projectId: projection.thread.projectId,
@@ -2998,7 +3005,9 @@ export const layer: Layer.Layer<
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
         readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
-        ...(device === undefined ? {} : { hasExecutionAccess: mayExecute }),
+        ...(device === undefined
+          ? { mayBeginExecution: mayStartProvider }
+          : { hasExecutionAccess: mayExecute }),
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,

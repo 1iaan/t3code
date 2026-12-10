@@ -14,15 +14,30 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerSettings from "../serverSettings.ts";
-import { legacyPairedSubject, resourceDeviceSubject } from "./DeviceResources.ts";
+import {
+  codexTestEnabled,
+  legacyPairedSubject,
+  resourceDeviceSubject,
+  resourceMode,
+} from "./DeviceResources.ts";
+
+export const mayStartCodexTest = Effect.fn("DeviceExecution.mayStartCodexTest")(function* (
+  instanceId: ModelSelection["instanceId"] | undefined,
+) {
+  if (!(yield* resourceMode)) return true;
+  if (instanceId === undefined) return false;
+  const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
+  const driver = settings.providerInstances[instanceId]?.driver ?? instanceId;
+  return driver !== "codex" || (yield* codexTestEnabled());
+});
 
 const messagePrefix = "device-resource:";
 
 export const messageIdForDevice = (device: string, messageId: string) =>
   MessageId.make(`${messagePrefix}${device}:${messageId}`);
 
-export function deviceForMessage(messageId: MessageId): string | undefined {
-  if (!messageId.startsWith(messagePrefix)) return undefined;
+export function deviceForMessage(messageId: MessageId | undefined): string | undefined {
+  if (typeof messageId !== "string" || !messageId.startsWith(messagePrefix)) return undefined;
   return messageId.slice(messagePrefix.length).split(":", 1)[0] ?? "";
 }
 

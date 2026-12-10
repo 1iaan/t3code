@@ -3164,7 +3164,18 @@ export const layerWsRpc = (
                     message: "Workspace or model access denied.",
                   });
               })
-            : Effect.void;
+            : DeviceExecution.mayStartCodexTest(input.modelSelection.instanceId).pipe(
+                Effect.orElseSucceed(() => false),
+                Effect.filterOrFail(
+                  (allowed) => allowed,
+                  () =>
+                    new OrchestrationV2ThreadLaunchError({
+                      commandId: request.commandId,
+                      projectId: request.projectId,
+                      message: "Administrator Codex testing is disabled.",
+                    }),
+                ),
+              );
           return Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": input.commandId,
             "orchestration_v2.project_id": input.projectId,

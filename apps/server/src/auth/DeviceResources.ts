@@ -47,6 +47,14 @@ export const registerCatalog = Effect.fn("DeviceResources.registerCatalog")(func
   `;
 });
 
+export const codexTestEnabled = Effect.fn("DeviceResources.codexTestEnabled")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const [policy] = yield* sql<{ enabled: number }>`
+    SELECT codex_test_enabled AS enabled FROM auth_resource_policy WHERE singleton = 1
+  `;
+  return policy?.enabled === 1;
+});
+
 export const read = Effect.fn("DeviceResources.read")(function* (principal: Principal) {
   const sql = yield* SqlClient.SqlClient;
   const admin = isAdministrator(principal);
@@ -88,6 +96,7 @@ export const read = Effect.fn("DeviceResources.read")(function* (principal: Prin
       : [];
   return {
     administrator: admin,
+    ...(admin && legacyPairs ? { codexTestEnabled: yield* codexTestEnabled() } : {}),
     devices,
     resources: rows.map((row) => ({
       key: row.key,
@@ -110,6 +119,11 @@ export const change = Effect.fn("DeviceResources.change")(function* (
   const admin = isAdministrator(principal);
   return yield* sql.withTransaction(
     Effect.gen(function* () {
+      if (input.action === "codex-test") {
+        if (!admin || !(yield* resourceMode.pipe(Effect.orElseSucceed(() => false)))) return false;
+        yield* sql`UPDATE auth_resource_policy SET codex_test_enabled = ${Number(input.enabled)} WHERE singleton = 1`;
+        return true;
+      }
       const now = DateTime.formatIso(yield* DateTime.now);
       const resource = yield* sql`SELECT 1 FROM auth_resources WHERE id = ${input.key}
       AND (${Number(admin)} OR owner_session_id = ${principal.sessionId})`;

@@ -655,6 +655,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
   readonly readLatestProviderTurnOrdinal?: ProviderAdapter.ProviderAdapterV2TurnInput["readLatestProviderTurnOrdinal"];
   readonly hasExecutionAccess?: Effect.Effect<boolean>;
+  readonly mayBeginExecution?: Effect.Effect<boolean>;
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -2399,7 +2400,16 @@ export const layer: Layer.Layer<
                             ),
                     ),
                   );
-        yield* Effect.andThen(shouldStart, checkExecutionAccess ?? Effect.void).pipe(
+        const checkStartAccess =
+          checkExecutionAccess ??
+          input.mayBeginExecution?.pipe(
+            Effect.filterOrFail(
+              (allowed) => allowed,
+              () => new Error("Administrator Codex testing is disabled."),
+            ),
+          ) ??
+          Effect.void;
+        yield* Effect.andThen(shouldStart, checkStartAccess).pipe(
           Effect.andThen(startTurn),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.

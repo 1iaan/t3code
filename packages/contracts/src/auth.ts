@@ -513,6 +513,7 @@ export type AuthRevokeConnectDeviceResult = typeof AuthRevokeConnectDeviceResult
 
 export const AuthResourceSnapshot = Schema.Struct({
   administrator: Schema.Boolean,
+  codexTestEnabled: Schema.optionalKey(Schema.Boolean),
   resources: Schema.Array(
     Schema.Struct({
       key: Schema.Int,
@@ -536,6 +537,7 @@ export const AuthResourceChange = Schema.Union([
     enabled: Schema.Boolean,
   }),
   Schema.Struct({ action: Schema.Literal("public"), key: Schema.Int, enabled: Schema.Boolean }),
+  Schema.Struct({ action: Schema.Literal("codex-test"), enabled: Schema.Boolean }),
 ]);
 export type AuthResourceChange = typeof AuthResourceChange.Type;
 

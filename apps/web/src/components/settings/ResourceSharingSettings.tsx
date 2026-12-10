@@ -51,6 +51,18 @@ export function ResourceSharingSettings() {
           <T>Models</T>
         </Button>
       </div>
+      {query.data?.codexTestEnabled !== undefined ? (
+        <label className="flex items-center gap-2">
+          <Checkbox
+            disabled={pending}
+            checked={query.data.codexTestEnabled}
+            onCheckedChange={(checked) =>
+              void update({ action: "codex-test", enabled: checked === true })
+            }
+          />
+          <T>Enable administrator Codex testing</T>
+        </label>
+      ) : null}
       {query.error ? (
         <p role="alert">{query.error}</p>
       ) : selected ? (
