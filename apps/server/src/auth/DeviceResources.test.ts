@@ -59,3 +59,43 @@ it.effect("filters catalog access by provider instance and active session", () =
     expect(yield* DeviceResources.visibleProviders(device, input)).toEqual([]);
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
+
+it.effect("checks that a resource owner is still paired before changing shares", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const owner = AuthSessionId.make("device-owner");
+    const recipient = AuthSessionId.make("device-recipient");
+    const issued = yield* DateTime.now;
+    const now = DateTime.formatIso(issued);
+    const expires = DateTime.formatIso(DateTime.add(issued, { days: 1 }));
+    for (const device of [owner, recipient]) {
+      yield* sql`
+        INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+        VALUES (${device}, ${DeviceResources.resourceDeviceSubject}, '[]', 'browser-session-cookie',
+          ${now}, ${expires})
+      `;
+    }
+    const [resource] = yield* sql<{ id: number }>`
+      INSERT INTO auth_resources (kind, provider_instance_id, resource_id, owner_session_id)
+      VALUES ('model', 'provider', 'model', ${owner}) RETURNING id
+    `;
+    const principal = {
+      sessionId: owner,
+      subject: DeviceResources.resourceDeviceSubject,
+      scopes: new Set<never>(),
+    };
+    const share = {
+      action: "share",
+      key: resource!.id,
+      device: recipient,
+      enabled: true,
+    } as const;
+    expect(yield* DeviceResources.change(principal, share)).toBe(true);
+    expect(yield* DeviceResources.change(principal, { ...share, enabled: false })).toBe(true);
+    yield* sql`UPDATE auth_sessions SET revoked_at = ${now} WHERE session_id = ${owner}`;
+    expect(yield* DeviceResources.change(principal, share)).toBe(false);
+    expect(
+      yield* sql`SELECT 1 FROM auth_resource_grants WHERE resource_key = ${share.key}`,
+    ).toEqual([]);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);

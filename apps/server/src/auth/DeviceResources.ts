@@ -119,12 +119,17 @@ export const change = Effect.fn("DeviceResources.change")(function* (
   const admin = isAdministrator(principal);
   return yield* sql.withTransaction(
     Effect.gen(function* () {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const [session] = yield* sql`SELECT 1 FROM auth_sessions
+        WHERE session_id = ${principal.sessionId} AND subject = ${principal.subject}
+          AND revoked_at IS NULL AND expires_at > ${now}`;
+      if (!session) return false;
+
       if (input.action === "codex-test") {
         if (!admin || !(yield* resourceMode.pipe(Effect.orElseSucceed(() => false)))) return false;
         yield* sql`UPDATE auth_resource_policy SET codex_test_enabled = ${Number(input.enabled)} WHERE singleton = 1`;
         return true;
       }
-      const now = DateTime.formatIso(yield* DateTime.now);
       const resource = yield* sql`SELECT 1 FROM auth_resources WHERE id = ${input.key}
       AND (${Number(admin)} OR owner_session_id = ${principal.sessionId})`;
       if (!resource.length) return false;
