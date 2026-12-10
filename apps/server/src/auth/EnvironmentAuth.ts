@@ -1653,6 +1653,7 @@ export const make = Effect.gen(function* () {
               "/api/auth/resources/change",
               "/api/auth/websocket-ticket/rpc",
             ].includes(pathname) ||
+            pathname.startsWith("/api/assets/") ||
             /^\/api\/orchestration\/threads\/[^/]+(?:\/(?:bounded|history|transcript))?$/.test(
               pathname,
             )

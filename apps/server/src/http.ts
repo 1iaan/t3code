@@ -38,6 +38,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Schedule from "effect/Schedule";
+import * as HttpBody from "effect/http/HttpBody";
 import * as Tracer from "effect/Tracer";
 import { cast, pipe } from "effect/Function";
 import {
@@ -65,6 +67,8 @@ import {
 } from "./assets/AttachmentUpload.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import { attachmentThread, resourceDeviceSubject } from "./auth/DeviceResources.ts";
 import { isDirectRouteRequest } from "./auth/utils.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
@@ -716,9 +720,26 @@ export const layerAssetRoute = HttpRouter.add(
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
 
+    const auth = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
+    const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
     const asset = yield* resolveAsset(
       suffix.slice(0, separatorIndex),
       suffix.slice(separatorIndex + 1),
+      (device, attachmentId) =>
+        Effect.gen(function* () {
+          if (Option.isNone(auth) || Option.isNone(sql)) return false;
+          const session = yield* auth.value.authenticateHttpRequest(request);
+          if (
+            session.sessionId !== device ||
+            session.subject !== resourceDeviceSubject ||
+            !session.scopes.includes(AuthOrchestrationReadScope)
+          )
+            return false;
+          const thread = yield* attachmentThread(device, attachmentId).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql.value),
+          );
+          return Option.isSome(thread);
+        }).pipe(Effect.orElseSucceed(() => false)),
     );
     if (!asset) {
       return HttpServerResponse.text("Not Found", { status: 404 });
@@ -776,6 +797,31 @@ export const layerAssetRoute = HttpRouter.add(
         ifModifiedSince: request.headers["if-modified-since"],
       },
     ).pipe(
+      Effect.map((response) => {
+        if (!asset.deviceAccess) return response;
+        const privateResponse = HttpServerResponse.setHeader(
+          response,
+          "cache-control",
+          "private, no-store",
+        );
+        const body = privateResponse.body;
+        if (body._tag !== "Stream") return privateResponse;
+        const revoked = asset.deviceAccess.pipe(
+          Effect.filterOrFail(
+            (allowed) => allowed,
+            () => new Error("Attachment access revoked."),
+          ),
+          Effect.repeat(Schedule.spaced("1 second")),
+        );
+        return HttpServerResponse.setBody(
+          privateResponse,
+          HttpBody.stream(
+            body.stream.pipe(Stream.interruptWhen(revoked)),
+            body.contentType,
+            body.contentLength,
+          ),
+        );
+      }),
       Effect.orElseSucceed(() => HttpServerResponse.text("Internal Server Error", { status: 500 })),
     );
   }),

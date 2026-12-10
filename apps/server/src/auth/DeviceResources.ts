@@ -171,6 +171,20 @@ export const mayReadWorkspaceRoot = (sessionId: string, workspaceRoot: string) =
     Effect.map((rows) => rows.length > 0),
   );
 
+export const attachmentThread = Effect.fn("DeviceResources.attachmentThread")(function* (
+  sessionId: string,
+  attachmentId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const candidates = yield* sql<{ threadId: string }>`
+    SELECT DISTINCT m.thread_id AS threadId
+    FROM orchestration_v2_projection_messages m,
+      json_each(m.payload_json -> '$.attachments') AS attachment
+    WHERE attachment.value ->> '$.id' = ${attachmentId}
+  `;
+  return yield* Effect.findFirst(candidates, ({ threadId }) => mayReadThread(sessionId, threadId));
+});
+
 export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(function* (
   sessionId: string,
   providers: ReadonlyArray<ServerProvider>,

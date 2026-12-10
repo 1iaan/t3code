@@ -161,6 +161,7 @@ const AssetClaimsSchema = Schema.Union([
     version: Schema.Literal(1),
     kind: Schema.Literal("attachment"),
     attachmentId: Schema.String,
+    deviceSessionId: Schema.optionalKey(Schema.String),
     download: Schema.optionalKey(Schema.Boolean),
     fileName: Schema.optionalKey(Schema.String),
     mimeType: Schema.optionalKey(Schema.String),
@@ -222,6 +223,7 @@ export type ResolvedAsset =
       readonly kind: "file";
       readonly path: string;
       readonly download?: boolean;
+      readonly deviceAccess?: Effect.Effect<boolean>;
       readonly fileName?: string;
       readonly mimeType?: string;
       readonly file?: OpenMediaFile;
@@ -645,6 +647,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
 
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (input: {
   readonly resource: AssetResource;
+  readonly deviceSessionId?: string;
   readonly workspaceRoot?: string;
   readonly projectFaviconPath?: string;
   /** Where a cloned project's checkout stands, while the clone tracker still knows it. */
@@ -784,7 +787,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           Effect.orElseSucceed(() => null),
         );
       }
-      const download = isGenericFile && !isVideo && inlinePreviewMimeType === undefined;
+      const download =
+        input.deviceSessionId !== undefined ||
+        (isGenericFile && !isVideo && inlinePreviewMimeType === undefined);
       // A client-named type is kept only where it cannot make the bytes render as a document.
       const mimeType =
         inlinePreviewMimeType ??
@@ -793,6 +798,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         version: 1,
         kind: "attachment",
         attachmentId: input.resource.attachmentId,
+        ...(input.deviceSessionId === undefined ? {} : { deviceSessionId: input.deviceSessionId }),
         ...(download ? { download: true } : {}),
         ...(input.resource.fileName !== undefined ? { fileName: input.resource.fileName } : {}),
         ...(mimeType !== undefined ? { mimeType } : {}),
@@ -1030,6 +1036,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
 export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   token: string,
   relativePath: string,
+  authorizeDeviceAttachment?: (sessionId: string, attachmentId: string) => Effect.Effect<boolean>,
 ) {
   const [encodedPayload, signature] = token.split(".");
   if (!encodedPayload || !signature) return null;
@@ -1045,6 +1052,12 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   if (!claims || claims.expiresAt <= (yield* Clock.currentTimeMillis)) return null;
 
   if (claims.kind === "attachment") {
+    const deviceAccess =
+      claims.deviceSessionId === undefined
+        ? undefined
+        : (authorizeDeviceAttachment?.(claims.deviceSessionId, claims.attachmentId) ??
+          Effect.succeed(false));
+    if (deviceAccess !== undefined && !(yield* deviceAccess)) return null;
     const config = yield* ServerConfig.ServerConfig;
     const attachmentPath = resolveAttachmentPathById({
       attachmentsDir: config.attachmentsDir,
@@ -1072,6 +1085,7 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     return {
       kind: "file",
       path: attachmentPath,
+      ...(deviceAccess === undefined ? {} : { deviceAccess }),
       ...(claims.download ? { download: true } : {}),
       ...(claims.fileName !== undefined ? { fileName: claims.fileName } : {}),
       ...(claims.mimeType !== undefined ? { mimeType: claims.mimeType } : {}),

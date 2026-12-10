@@ -1439,6 +1439,36 @@ describe("AssetAccess", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("checks the device and current attachment grant on every signed request", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const attachmentId = "thread-1-00000000-0000-4000-8000-000000000003";
+      yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+      yield* fs.writeFile(path.join(config.attachmentsDir, `${attachmentId}.png`), screenshotPng);
+      const url = yield* issueAssetUrl({
+        deviceSessionId: "paired-device",
+        resource: { _tag: "attachment", attachmentId },
+      });
+      const suffix = url.relativeUrl.slice(ASSET_ROUTE_PREFIX.length + 1);
+      const separator = suffix.indexOf("/");
+      const token = suffix.slice(0, separator);
+      const file = suffix.slice(separator + 1);
+      let granted = true;
+      const authorize = (session: string, id: string) =>
+        Effect.succeed(granted && session === "paired-device" && id === attachmentId);
+      expect(yield* resolveAsset(token, file)).toBeNull();
+      expect(yield* resolveAsset(token, file, authorize)).toMatchObject({
+        kind: "file",
+        deviceAccess: expect.anything(),
+        download: true,
+      });
+      granted = false;
+      expect(yield* resolveAsset(token, file, authorize)).toBeNull();
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("ignores a client-named document type for image attachments", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;

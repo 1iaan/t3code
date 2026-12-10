@@ -298,6 +298,7 @@ import * as DeviceShell from "./orchestration-v2/DeviceShell.ts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import * as DeviceExecution from "./auth/DeviceExecution.ts";
 import {
+  attachmentThread,
   mayReadThread,
   mayReadWorkspaceRoot,
   visibleProviders,
@@ -4276,6 +4277,20 @@ export const layerWsRpc = (
         [WS_METHODS.assetsCreateUrl]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
+            if (restricted) {
+              const denied = () =>
+                new AssetWorkspaceContextNotFoundError({ resource: input.resource });
+              if (input.resource._tag !== "attachment") return yield* denied();
+              const attachmentId = input.resource.attachmentId;
+              const thread = yield* attachmentThread(currentSessionId, attachmentId).pipe(
+                Effect.mapError(denied),
+              );
+              if (Option.isNone(thread)) return yield* denied();
+              return yield* issueAssetUrl({
+                deviceSessionId: currentSessionId,
+                resource: { _tag: "attachment", attachmentId, disposition: "attachment" },
+              });
+            }
             const path = yield* Path.Path;
             if (
               input.resource._tag === "attachment" ||

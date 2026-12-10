@@ -102,6 +102,8 @@ export async function installEnvironmentHttpTest(scenario: EnvironmentHttpTestSc
               }),
             )
             .handle("token", () => unexpectedEndpoint("auth.token"))
+            .handle("resourceSharing", () => unexpectedEndpoint("auth.resourceSharing"))
+            .handle("changeResourceSharing", () => unexpectedEndpoint("auth.changeResourceSharing"))
             .handle("webSocketTicket", () => unexpectedEndpoint("auth.webSocketTicket"))
             .handle("webSocketTicketFor", () => unexpectedEndpoint("auth.webSocketTicketFor"))
             .handle(

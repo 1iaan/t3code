@@ -385,6 +385,7 @@ const resourceMethods = new Set<string>([
   WS_METHODS.serverProbe,
   WS_METHODS.projectsCreateNew,
   WS_METHODS.projectsReadFile,
+  WS_METHODS.assetsCreateUrl,
   WS_METHODS.subscribeServerConfig,
   WS_METHODS.subscribeServerLifecycle,
   WS_METHODS.serverGetConfig,
