@@ -3,6 +3,7 @@ import type { M } from "gt-i18n";
 import {
   isOrchestrationV2WorkActive,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2GetThreadProjectionError,
   type EnvironmentId as EnvironmentIdType,
   type OrchestrationV2ThreadDetailSnapshot,
   type OrchestrationV2ThreadHistoryPage,
@@ -1621,6 +1622,17 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           yield* Queue.offer(resubscribes, undefined);
         }),
         onExpectedFailure: Effect.fn("EnvironmentThreadState.onExpectedFailure")(function* (cause) {
+          const accessRevoked = cause.reasons.some(
+            (reason) =>
+              reason._tag === "Fail" &&
+              reason.error instanceof OrchestrationV2GetThreadProjectionError &&
+              reason.error.reason === "workspace_access_denied",
+          );
+          if (accessRevoked) {
+            yield* Ref.set(forceSnapshot, true);
+            yield* setDeleted();
+            return;
+          }
           const retryOverHttp = !isAuthorizationFailure(cause) && (yield* failedSocketOnlyOpen);
           if (!retryOverHttp) yield* setStreamError(formatThreadError(cause));
         }),

@@ -5066,6 +5066,7 @@ export class OrchestrationV2GetThreadProjectionError extends Schema.TaggedError<
   {
     threadId: ThreadId,
     message: Schema.String,
+    reason: Schema.optionalKey(Schema.Literal("workspace_access_denied")),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

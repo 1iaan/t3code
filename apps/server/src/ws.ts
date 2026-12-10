@@ -2455,6 +2455,7 @@ export const layerWsRpc = (
           new OrchestrationV2GetThreadProjectionError({
             threadId,
             message: "Workspace access denied.",
+            reason: "workspace_access_denied",
           });
         return mayReadThread(currentSessionId, threadId).pipe(
           Effect.mapError(denied),
