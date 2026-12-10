@@ -2505,6 +2505,10 @@ export const layerWsRpc = (
       });
 
       const loadDeviceServerConfig = Effect.fn("ws.loadDeviceServerConfig")(function* () {
+        const providers = yield* visibleProviders(
+          currentSessionId,
+          yield* providerRegistry.getProviders,
+        ).pipe(Effect.orDie);
         return {
           environment: yield* serverEnvironment.getDescriptor,
           auth: yield* serverAuth.getDescriptor(),
@@ -2512,10 +2516,7 @@ export const layerWsRpc = (
           keybindingsConfigPath: "/",
           keybindings: [],
           issues: [],
-          providers: yield* visibleProviders(
-            currentSessionId,
-            yield* providerRegistry.getProviders,
-          ).pipe(Effect.orDie),
+          providers,
           availableEditors: [],
           observability: {
             logsDirectoryPath: "/",
@@ -2524,7 +2525,15 @@ export const layerWsRpc = (
             otlpTracesEnabled: false,
             otlpLogsEnabled: false,
           },
-          settings: DEFAULT_SERVER_SETTINGS,
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: Object.fromEntries(
+              providers.map((provider) => [
+                provider.instanceId,
+                { driver: provider.driver, enabled: provider.enabled, config: {} },
+              ]),
+            ),
+          },
         };
       });
 
