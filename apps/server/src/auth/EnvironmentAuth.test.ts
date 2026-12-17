@@ -92,6 +92,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             subject: DeviceResources.legacyPairedSubject,
             method: "bearer-access-token",
           });
+          const admin = yield* sessions.issue({
+            subject: DeviceResources.legacyPairedSubject,
+            method: "browser-session-cookie",
+            scopes: AuthAdministrativeClientScopes,
+          });
+          const sql = yield* SqlClient.SqlClient;
+          const cookie = makeCookieRequest(sessions.cookieName, admin.token);
+          expect((yield* auth.getSessionState(cookie)).resourceRole).toBe("device");
+          yield* sql`UPDATE auth_sessions SET subject = 'administrative-bootstrap' WHERE session_id = ${admin.sessionId}`;
+          const upgraded = yield* auth.getSessionState(cookie);
+          expect(upgraded).toMatchObject({
+            sessionId: admin.sessionId,
+            resourceRole: "administrator",
+          });
+          yield* sql`UPDATE auth_sessions SET subject = 'one-time-token' WHERE session_id = ${admin.sessionId}`;
+          expect((yield* auth.getSessionState(cookie)).resourceRole).toBe("device");
           const unenrolled = yield* sessions.issue({
             subject: "cli-issued-session",
             method: "bearer-access-token",

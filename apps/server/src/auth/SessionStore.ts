@@ -1,5 +1,6 @@
 import {
   AuthSessionId,
+  AuthAccessWriteScope,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
@@ -923,7 +924,15 @@ const make = Effect.gen(function* () {
         method: claims.method,
         client: toClientMetadata(row.value.client),
         expiresAt: rowHoldsDeadline ? row.value.expiresAt : expiresAt.value,
-        subject: claims.sub,
+        // A server-side upgrade can designate an existing paired browser as an administrator.
+        // Match WebSocket ticket verification without reissuing the signed cookie.
+        subject:
+          claims.method === "browser-session-cookie" &&
+          claims.sub === "one-time-token" &&
+          row.value.subject === "administrative-bootstrap" &&
+          row.value.scopes.includes(AuthAccessWriteScope)
+            ? row.value.subject
+            : claims.sub,
         scopes: row.value.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
         ...(claims.rtc ? { runtimeModeCeiling: claims.rtc } : {}),
