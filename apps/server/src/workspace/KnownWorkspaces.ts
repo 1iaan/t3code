@@ -36,6 +36,48 @@ export const isWithinRoot = (path: Path.Path, candidate: string, root: string) =
   );
 };
 
+/** Check a registered, canonical device workspace before binding it into a sandbox. */
+export function canMountDeviceWorkspace(
+  path: Path.Path,
+  workspace: string,
+  home: string,
+  config: Pick<ServerConfig.ServerConfig["Service"], "stateDir" | "secretsDir" | "baseDir">,
+) {
+  const inside = (root: string) => isWithinRoot(path, workspace, root);
+  const overlaps = (root: string) => inside(root) || isWithinRoot(path, root, workspace);
+  if (!path.isAbsolute(workspace) || isWithinRoot(path, home, workspace)) return false;
+  if (
+    [
+      config.stateDir,
+      config.secretsDir,
+      path.join(home, ".ssh"),
+      path.join(home, ".codex"),
+      "/usr",
+      "/lib",
+      "/lib64",
+      "/bin",
+      "/etc",
+      "/proc",
+      "/sys",
+      "/dev",
+      "/run",
+      "/root",
+      "/tmp",
+      "/codex",
+    ].some(overlaps)
+  )
+    return false;
+
+  // Service accounts can live under /var/lib. Only expose their workspace or an
+  // individual project, never the project collection or an arbitrary /var subtree.
+  if (!inside("/var")) return true;
+  const projectRoots = [path.join(home, "projects"), path.join(config.baseDir, "projects")];
+  return (
+    inside(path.join(home, "workspace")) ||
+    projectRoots.some((root) => workspace !== root && inside(root))
+  );
+}
+
 export class KnownWorkspaces extends Context.Service<
   KnownWorkspaces,
   {

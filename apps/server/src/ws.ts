@@ -4751,33 +4751,8 @@ export const layerWsRpc = (
                   const cwd = yield* fileSystem
                     .realPath(project.value.workspaceRoot)
                     .pipe(Effect.mapError(denied));
-                  // Never expose a root that encloses T3 data or the server user's home.
                   const home = yield* HostProcess.HomeDirectory;
-                  const inside = (root: string, file: string) => {
-                    const relative = path.relative(root, file);
-                    return (
-                      relative === "" ||
-                      (relative !== ".." &&
-                        !relative.startsWith(`..${path.sep}`) &&
-                        !path.isAbsolute(relative))
-                    );
-                  };
-                  const protectedRoots = [
-                    config.stateDir,
-                    config.secretsDir,
-                    "/usr",
-                    "/etc",
-                    "/proc",
-                    "/sys",
-                    "/dev",
-                    "/run",
-                    "/var",
-                    "/root",
-                  ];
-                  if (
-                    inside(cwd, home) ||
-                    protectedRoots.some((root) => inside(cwd, root) || inside(root, cwd))
-                  ) {
+                  if (!KnownWorkspaces.canMountDeviceWorkspace(path, cwd, home, config)) {
                     return yield* denied();
                   }
                   const projects = yield* projectStore.listShells({}).pipe(Effect.mapError(denied));
@@ -4786,7 +4761,11 @@ export const layerWsRpc = (
                     const root = yield* fileSystem
                       .realPath(other.workspaceRoot)
                       .pipe(Effect.orElseSucceed(() => path.resolve(other.workspaceRoot)));
-                    if (inside(cwd, root) || inside(root, cwd)) return yield* denied();
+                    if (
+                      KnownWorkspaces.isWithinRoot(path, cwd, root) ||
+                      KnownWorkspaces.isWithinRoot(path, root, cwd)
+                    )
+                      return yield* denied();
                   }
                   return deviceTerminalStream(
                     input,

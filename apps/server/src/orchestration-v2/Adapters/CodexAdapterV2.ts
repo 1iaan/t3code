@@ -133,7 +133,7 @@ import {
   deviceCodexHomeDirectory,
   usesDeviceCodexSandbox,
 } from "../../provider/DeviceCodexSandbox.ts";
-import { isWithinRoot } from "../../workspace/KnownWorkspaces.ts";
+import { canMountDeviceWorkspace } from "../../workspace/KnownWorkspaces.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
@@ -2427,28 +2427,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 .realPath(input.runtimePolicy.cwd)
                 .pipe(Effect.mapError(deny));
               const hostHome = yield* HostProcess.HomeDirectory;
-              const protectedRoots = [
-                serverConfig.stateDir,
-                "/usr",
-                "/lib",
-                "/bin",
-                "/etc",
-                "/proc",
-                "/sys",
-                "/dev",
-                "/run",
-                "/var",
-                "/root",
-                "/tmp",
-                "/codex",
-              ];
               if (
                 (yield* fileSystem.realPath(home).pipe(Effect.mapError(deny))) !== home ||
-                isWithinRoot(path, hostHome, workspace) ||
-                protectedRoots.some(
-                  (root) =>
-                    isWithinRoot(path, workspace, root) || isWithinRoot(path, root, workspace),
-                )
+                !canMountDeviceWorkspace(path, workspace, hostHome, serverConfig)
               )
                 return yield* deny();
               return { workspace, home };
