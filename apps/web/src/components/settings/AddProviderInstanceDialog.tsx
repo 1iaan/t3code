@@ -29,10 +29,14 @@ import {
   usePersistEnvironmentProviderInstanceMutation,
 } from "../../hooks/useSettings";
 
-import { cn } from "../../lib/utils";
+import { cn, randomUUID } from "../../lib/utils";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
-import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import {
+  readEnvironmentScope,
+  useEnvironmentScope,
+  useEnvironmentSessionState,
+} from "../../state/session";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
 import { Badge } from "../ui/badge";
@@ -172,6 +176,9 @@ export function AddProviderInstanceDialog({
   const persistProviderInstance = usePersistEnvironmentProviderInstanceMutation(environmentId);
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
 
+  const personal = useEnvironmentSessionState(environmentId).data?.resourceRole === "device";
+  // Two devices can pick the same default name without seeing each other's accounts.
+  const [suffix] = useState(() => randomUUID().slice(0, 12));
   const [wizardStep, setWizardStep] = useState(0);
   const [addingChatGptAccount, setAddingChatGptAccount] = useState(false);
   // Drivers the administrator's policy leaves out are not offered at all.
@@ -231,8 +238,11 @@ export function AddProviderInstanceDialog({
     deriveAvailableInstanceId(
       (candidateLabel) => {
         const fallback = isAcpRegistry ? `${driver}_custom` : driver;
-        if (candidateLabel === driverOption.label) return fallback;
-        return deriveInstanceId(driver, candidateLabel) || fallback;
+        const base =
+          candidateLabel === driverOption.label
+            ? fallback
+            : deriveInstanceId(driver, candidateLabel) || fallback;
+        return personal ? `${base.slice(0, 51)}_${suffix}` : base;
       },
       label,
       existingIds,
