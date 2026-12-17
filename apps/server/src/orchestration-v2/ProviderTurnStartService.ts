@@ -39,11 +39,13 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
 } from "./Adapters/ClaudeAdapterV2.ts";
+import { isDeviceWorkspaceRoot } from "../workspace/KnownWorkspaces.ts";
 import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -434,6 +436,7 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const sql = yield* SqlClient.SqlClient;
     const settings = yield* ServerSettings.ServerSettingsService;
+    const serverConfig = yield* ServerConfig.ServerConfig;
     const projects = yield* ProjectService.ProjectService;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
@@ -1222,11 +1225,15 @@ export const layer: Layer.Layer<
           WHERE project_id = ${projection.thread.projectId} AND deleted_at IS NULL
         `;
         const cwd = resolvedRuntimePolicy.cwd;
+        const home = yield* HostProcess.HomeDirectory;
         const matchesWorkspace =
           workspace &&
           cwd !== null &&
           (yield* Effect.all([fileSystem.realPath(workspace.root), fileSystem.realPath(cwd)]).pipe(
-            Effect.map(([root, workingDirectory]) => root === workingDirectory),
+            Effect.map(
+              ([root, workingDirectory]) =>
+                root === workingDirectory && isDeviceWorkspaceRoot(path, root, home, serverConfig),
+            ),
             Effect.orElseSucceed(() => false),
           ));
         if (!matchesWorkspace || resolvedRuntimePolicy.workspace?.extraRoots.length) {

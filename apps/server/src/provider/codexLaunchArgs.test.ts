@@ -10,6 +10,21 @@ import {
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
 
+import { sharedCodexArgs } from "./SharedCodex.ts";
+
+it("keeps native Codex launch arguments and only disables memory for shared devices", () => {
+  const args = codexAppServerArgs("--profile work");
+  NodeAssert.deepEqual(sharedCodexArgs(args), [
+    ...args,
+    "-c",
+    "features.memories=false",
+    "-c",
+    "memories.generate_memories=false",
+    "-c",
+    "memories.use_memories=false",
+  ]);
+});
+
 const decodeCodexSettings = Schema.decodeUnknownSync(CodexSettings);
 
 describe("codexAppServerArgs", () => {

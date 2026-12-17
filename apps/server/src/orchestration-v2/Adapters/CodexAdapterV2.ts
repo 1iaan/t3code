@@ -128,12 +128,7 @@ import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachme
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
-import {
-  deviceCodexAppServerArgs,
-  deviceCodexHomeDirectory,
-  usesDeviceCodexSandbox,
-} from "../../provider/DeviceCodexSandbox.ts";
-import { canMountDeviceWorkspace } from "../../workspace/KnownWorkspaces.ts";
+import { isSharedCodexInstance, sharedCodexArgs } from "../../provider/SharedCodex.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
@@ -965,7 +960,6 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
-    readonly deviceSandbox?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
@@ -973,14 +967,12 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
   }) {
     const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
-    const approvalPolicy = input.deviceSandbox
-      ? "never"
-      : input.runtimePolicy.approvalPolicy === undefined
+    const approvalPolicy =
+      input.runtimePolicy.approvalPolicy === undefined
         ? runtimeModeDefaults.approvalPolicy
         : yield* decodeTurnApprovalPolicy(input.runtimePolicy.approvalPolicy);
-    const baseSandboxPolicy = input.deviceSandbox
-      ? undefined
-      : input.runtimePolicy.sandboxPolicy === undefined
+    const baseSandboxPolicy =
+      input.runtimePolicy.sandboxPolicy === undefined
         ? runtimeModeDefaults.sandboxPolicy
         : yield* decodeTurnSandboxPolicy(input.runtimePolicy.sandboxPolicy);
     const extraRoots = input.runtimePolicy.workspace?.extraRoots ?? [];
@@ -1729,10 +1721,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
-    readonly deviceSandbox?: {
-      readonly home: string;
-      readonly workspace: string;
-    };
+    readonly sharedCodex?: boolean;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
     ProviderAdapter.ProviderAdapterOpenSessionError,
@@ -2114,39 +2103,12 @@ class CodexDeviceModelError extends Schema.TaggedError<CodexDeviceModelError>()(
   { message: Schema.String },
 ) {}
 
-const makeDeviceCodexSpawnCommand = Effect.fn("CodexAdapterV2.deviceSpawn")(function* (
-  input: NonNullable<Parameters<CodexAppServerClientFactoryShape["open"]>[0]["deviceSandbox"]>,
-  binary: string,
-  providerSessionId: OrchestrationV2ProviderSession["id"],
-) {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const emptyConfig = yield* fileSystem.makeTempFileScoped().pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProviderAdapter.ProviderAdapterOpenSessionError({
-          driver: CODEX_PROVIDER,
-          providerSessionId,
-          cause,
-        }),
-    ),
-  );
-  return {
-    command: ChildProcess.make(
-      "/usr/bin/bwrap",
-      deviceCodexAppServerArgs({ ...input, binary, emptyConfig }),
-      { env: {}, extendEnv: false, forceKillAfter: CODEX_APP_SERVER_FORCE_KILL_AFTER },
-    ),
-    unit: undefined,
-  };
-});
-
 export const layerAppServerClientFactory: Layer.Layer<
   CodexAppServerClientFactory,
   never,
   | ChildProcessSpawner.ChildProcessSpawner
   | PortScanner.PortDiscovery
   | ProviderEventLoggers.ProviderEventLoggers
-  | FileSystem.FileSystem
 > = Layer.effect(
   CodexAppServerClientFactory,
   Effect.gen(function* () {
@@ -2154,7 +2116,6 @@ export const layerAppServerClientFactory: Layer.Layer<
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
-    const fileSystem = yield* FileSystem.FileSystem;
 
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
@@ -2164,26 +2125,18 @@ export const layerAppServerClientFactory: Layer.Layer<
           ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
         };
         const binaryPath = input.settings.binaryPath || "codex";
-        const { command, unit } = input.deviceSandbox
-          ? yield* makeDeviceCodexSpawnCommand(
-              input.deviceSandbox,
-              binaryPath === "codex" ? "/usr/bin/codex" : binaryPath,
-              input.providerSessionId,
-            ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem))
-          : yield* Effect.gen(function* () {
-              const args = yield* resolveCodexAppServerArgs({
-                binaryPath,
-                launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
-                cwd: yield* HostProcess.WorkingDirectory,
-                environment,
-              }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-              return yield* makeCodexAppServerSpawnCommand({
-                command: binaryPath,
-                args,
-                env: environment,
-                threadId: input.threadId,
-              }).pipe(Effect.provideService(AgentScope, agentScope));
-            });
+        const args = yield* resolveCodexAppServerArgs({
+          binaryPath,
+          launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+          cwd: yield* HostProcess.WorkingDirectory,
+          environment,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const { command, unit } = yield* makeCodexAppServerSpawnCommand({
+          command: binaryPath,
+          args: input.sharedCodex ? sharedCodexArgs(args) : args,
+          env: environment,
+          threadId: input.threadId,
+        }).pipe(Effect.provideService(AgentScope, agentScope));
         // Finalizers run in reverse order: reap detached work after terminating the app-server.
         if (unit !== undefined) yield* Scope.addFinalizer(scope, agentScope.stop(unit));
         const handle = yield* spawner.spawn(command).pipe(
@@ -2201,7 +2154,7 @@ export const layerAppServerClientFactory: Layer.Layer<
         yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
           Effect.sync(release),
         );
-        const protocolLogger = input.deviceSandbox
+        const protocolLogger = input.sharedCodex
           ? undefined
           : makeCodexAppServerProtocolLogger({
               nativeEventLogger,
@@ -2264,7 +2217,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   );
 
   const path = yield* Path.Path;
-  const deviceSandbox = yield* usesDeviceCodexSandbox(instanceId).pipe(
+  const sharedCodex = yield* isSharedCodexInstance(instanceId).pipe(
     Effect.mapError(
       (cause) =>
         new ProviderAdapterDriverCreateError({
@@ -2299,7 +2252,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     serverConfig,
     continuationRequests,
     watchCommandStops: portDiscovery.watchAgentCommandStops,
-    ...(deviceSandbox ? { deviceSandboxPath: path } : {}),
+    sharedCodex,
     ...hooks,
   });
 });
@@ -2309,7 +2262,7 @@ export interface CodexAdapterV2Options {
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly clientFactory: CodexAppServerClientFactoryShape;
-  readonly deviceSandboxPath?: Path.Path;
+  readonly sharedCodex?: boolean;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
@@ -2348,10 +2301,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         ),
       );
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
-  const { deviceSandboxPath } = adapterOptions;
-  const deviceSandbox = deviceSandboxPath !== undefined;
+  const sharedCodex = adapterOptions.sharedCodex === true;
   const readMcpSession = (threadId: ThreadId | null) =>
-    deviceSandbox || threadId === null ? Effect.undefined : mcpSessions.read(threadId);
+    sharedCodex || threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
   // Codex restarts a thread's MCP servers on each resume, and an idle thread or app-server
@@ -2365,7 +2317,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     getCapabilities: Effect.fn("CodexAdapterV2.getCapabilities")(function () {
       const capabilities = CodexProviderCapabilitiesV2;
       return Effect.succeed(
-        deviceSandbox
+        sharedCodex
           ? {
               ...capabilities,
               sessions: {
@@ -2395,7 +2347,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
       function* (input) {
         const scope = yield* Scope.Scope;
         const resolvedRuntime =
-          deviceSandbox || adapterOptions.resolveRuntime === undefined
+          adapterOptions.resolveRuntime === undefined
             ? undefined
             : yield* adapterOptions.resolveRuntime.pipe(
                 Effect.mapError(
@@ -2407,34 +2359,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
-        const sandbox = deviceSandboxPath
-          ? yield* Effect.gen(function* () {
-              const path = deviceSandboxPath;
-              const deny = () =>
-                new ProviderAdapter.ProviderAdapterOpenSessionError({
-                  driver: CODEX_PROVIDER,
-                  providerSessionId: input.providerSessionId,
-                  cause: "The device Codex instance requires its dedicated login and workspace.",
-                });
-              const home = path.join(serverConfig.secretsDir, deviceCodexHomeDirectory);
-              if (
-                adapterOptions.settings.setupMode === "managed" ||
-                path.resolve(adapterOptions.settings.homePath) !== home ||
-                input.runtimePolicy.cwd === null
-              )
-                return yield* deny();
-              const workspace = yield* fileSystem
-                .realPath(input.runtimePolicy.cwd)
-                .pipe(Effect.mapError(deny));
-              const hostHome = yield* HostProcess.HomeDirectory;
-              if (
-                (yield* fileSystem.realPath(home).pipe(Effect.mapError(deny))) !== home ||
-                !canMountDeviceWorkspace(path, workspace, hostHome, serverConfig)
-              )
-                return yield* deny();
-              return { workspace, home };
-            })
-          : undefined;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
@@ -2442,7 +2366,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           runtimePolicy: input.runtimePolicy,
           settings: resolvedRuntime?.config ?? adapterOptions.settings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
-          ...(sandbox === undefined ? {} : { deviceSandbox: sandbox }),
+          sharedCodex,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
         const additionalContextByThread = yield* Ref.make(
@@ -2597,23 +2521,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             );
         // Read per thread: a workspace's project config can add its own servers.
         const readStdioMcpServers = (cwd: string | null | undefined) =>
-          deviceSandbox
-            ? Effect.succeed([] as ReadonlyArray<string>)
-            : ensureInitialized.pipe(
-                Effect.andThen(
-                  client.request("config/read", {
-                    ...(cwd == null ? {} : { cwd }),
-                    includeLayers: false,
-                  }),
-                ),
-                Effect.map((response) => codexStdioMcpServerNames(response.config.mcp_servers)),
-                Effect.catch(() =>
-                  Effect.logDebug("Codex config read failed.").pipe(
-                    Effect.as<ReadonlyArray<string>>([]),
-                  ),
-                ),
-                withAppServerDeadline("config/read"),
-              );
+          ensureInitialized.pipe(
+            Effect.andThen(
+              client.request("config/read", {
+                ...(cwd == null ? {} : { cwd }),
+                includeLayers: false,
+              }),
+            ),
+            Effect.map((response) => codexStdioMcpServerNames(response.config.mcp_servers)),
+            Effect.catch(() =>
+              Effect.logDebug("Codex config read failed.").pipe(
+                Effect.as<ReadonlyArray<string>>([]),
+              ),
+            ),
+            withAppServerDeadline("config/read"),
+          );
         const now = yield* DateTime.now;
         const session = providerSession({
           providerSessionId: input.providerSessionId,
@@ -5892,7 +5814,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
         );
         yield* client.handleServerNotification("model/rerouted", (payload) =>
-          deviceSandbox
+          sharedCodex
             ? retireAppServer(
                 new CodexDeviceModelError({
                   message: "The device Codex instance refused a model reroute.",
@@ -8641,10 +8563,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const mcpSession = yield* readMcpSession(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
-            if (
-              deviceSandbox &&
-              !models.some(({ slug }) => slug === turnInput.modelSelection.model)
-            )
+            if (sharedCodex && !models.some(({ slug }) => slug === turnInput.modelSelection.model))
               return yield* new CodexDeviceModelError({
                 message: "The selected Codex model is no longer available.",
               });
@@ -8681,10 +8600,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }).pipe(withAppServerDeadline("thread/resume"));
             }
             const turnStartParams = yield* buildCodexTurnStartParams({
-              cyberAccess: deviceSandbox
-                ? undefined
-                : codexCyberAccess(models, turnInput.modelSelection.model),
-              deviceSandbox,
+              cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               models,
               nativeThreadId: threadId,
               codexInput,
@@ -9126,7 +9042,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               Effect.flatMap(([mcpSession, stdioMcpServers, models]) =>
                 client
                   .request("thread/start", {
-                    ...(deviceSandbox ? { ephemeral: true } : {}),
+                    ...(sharedCodex ? { ephemeral: true } : {}),
                     ...codexThreadRuntimeParams({
                       threadId: threadInput.threadId,
                       mcpSession,
@@ -9141,7 +9057,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   })
                   .pipe(
                     Effect.tap((response) =>
-                      deviceSandbox && response.model !== threadInput.modelSelection.model
+                      sharedCodex && response.model !== threadInput.modelSelection.model
                         ? Effect.fail(
                             new CodexDeviceModelError({
                               message: "The selected Codex model was replaced.",

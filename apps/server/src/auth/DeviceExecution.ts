@@ -19,7 +19,7 @@ import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { usesDeviceCodexSandbox } from "../provider/DeviceCodexSandbox.ts";
+import { isSharedCodexInstance } from "../provider/SharedCodex.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
@@ -118,7 +118,7 @@ const supportsDeviceProvider = Effect.fn("DeviceExecution.supportsDeviceProvider
   if (instance === undefined || instance.enabled === false) return false;
   const config = instance.config as Readonly<Record<string, unknown>> | undefined;
   if (instance.driver === "codex") {
-    return config?.setupMode !== "managed" && (yield* usesDeviceCodexSandbox(instanceId));
+    return yield* isSharedCodexInstance(instanceId);
   }
   // Device Replay consumes bundled fixtures and makes no client-side tool requests.
   if (instance.driver !== "acpRegistry") return false;

@@ -3236,7 +3236,6 @@ export const layerWsRpc = (
                 commandId: CommandId.make(
                   `device-resource:${currentSessionId}:${request.commandId}`,
                 ),
-                runtimeMode: "approval-required" as const,
                 generateTitle: false,
                 modelSelection: {
                   instanceId: request.modelSelection.instanceId,
@@ -4752,7 +4751,7 @@ export const layerWsRpc = (
                     .realPath(project.value.workspaceRoot)
                     .pipe(Effect.mapError(denied));
                   const home = yield* HostProcess.HomeDirectory;
-                  if (!KnownWorkspaces.canMountDeviceWorkspace(path, cwd, home, config)) {
+                  if (!KnownWorkspaces.isDeviceWorkspaceRoot(path, cwd, home, config)) {
                     return yield* denied();
                   }
                   const projects = yield* projectStore.listShells({}).pipe(Effect.mapError(denied));

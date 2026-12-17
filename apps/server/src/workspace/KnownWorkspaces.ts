@@ -36,8 +36,8 @@ export const isWithinRoot = (path: Path.Path, candidate: string, root: string) =
   );
 };
 
-/** Check a registered, canonical device workspace before binding it into a sandbox. */
-export function canMountDeviceWorkspace(
+/** Validate the initial working directory. Commands can still change directories. */
+export function isDeviceWorkspaceRoot(
   path: Path.Path,
   workspace: string,
   home: string,
