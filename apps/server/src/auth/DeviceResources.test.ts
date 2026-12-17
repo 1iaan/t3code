@@ -1,15 +1,13 @@
 import {
-  AuthOrchestrationOperateScope,
+  AuthAccessWriteScope,
   AuthSessionId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -80,7 +78,7 @@ it.effect("checks that a resource owner is still paired before changing shares",
     }
     const [resource] = yield* sql<{ id: number }>`
       INSERT INTO auth_resources (kind, provider_instance_id, resource_id, owner_session_id)
-      VALUES ('model', 'provider', 'model', ${owner}) RETURNING id
+      VALUES ('workspace', '', 'workspace', ${owner}) RETURNING id
     `;
     const principal = {
       sessionId: owner,
@@ -103,97 +101,98 @@ it.effect("checks that a resource owner is still paired before changing shares",
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
 
-it.effect(
-  "creates only configured models and keeps ownership and sharing tied to the creator",
-  () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const owner = AuthSessionId.make("model-creator");
-      const recipient = AuthSessionId.make("model-recipient");
-      const control = AuthSessionId.make("model-control");
-      const subject = DeviceResources.resourceDeviceSubject;
-      const issued = yield* DateTime.now;
-      const now = DateTime.formatIso(issued);
-      const expires = DateTime.formatIso(DateTime.add(issued, { days: 1 }));
-      for (const device of [owner, recipient, control]) {
-        const storedSubject = device === owner ? DeviceResources.legacyPairedSubject : subject;
-        yield* sql`
-          INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
-          VALUES (${device}, ${storedSubject}, '[]', 'browser-session-cookie', ${now}, ${expires})
-        `;
-      }
-      const principal = (sessionId: AuthSessionId) => ({
-        sessionId,
-        subject,
-        scopes: new Set([AuthOrchestrationOperateScope]),
-      });
-      const providers = [provider("first"), provider("second")];
-      const create = {
-        action: "create-model",
-        instanceId: "second",
-        modelId: "same-model",
-      } as const;
-
-      yield* DeviceResources.registerCatalog(providers);
-      expect((yield* DeviceResources.read(principal(owner), providers)).creatableModels).toEqual([
-        { instanceId: "second", modelId: "same-model", providerName: "second", name: "Same model" },
-      ]);
-      expect(yield* DeviceResources.visibleProviders(owner, providers)).toEqual([]);
-      expect(
-        yield* DeviceResources.change(
-          { ...principal(owner), scopes: new Set<never>() },
-          create,
-          providers,
-        ),
-      ).toBe(false);
-      expect(
-        yield* DeviceResources.change(
-          principal(owner),
-          { ...create, instanceId: "first" },
-          providers,
-        ),
-      ).toBe(false);
-      expect(yield* DeviceResources.change(principal(owner), create, providers)).toBe(true);
-      expect(yield* DeviceResources.change(principal(recipient), create, providers)).toBe(false);
-      const created = (yield* DeviceResources.read(principal(owner), providers)).resources[0]!;
-      expect(created).toMatchObject({
-        instanceId: "second",
-        owner,
-        publicModel: false,
-        canManage: true,
-      });
-      expect((yield* DeviceResources.read(principal(control), providers)).resources).toEqual([]);
-      const share = {
-        action: "share",
-        key: created.key,
-        device: recipient,
-        enabled: true,
-      } as const;
-      expect(yield* DeviceResources.change(principal(owner), share)).toBe(true);
-      expect((yield* DeviceResources.visibleProviders(recipient, providers))[0]?.instanceId).toBe(
-        "second",
-      );
-      expect(
-        yield* DeviceResources.change(principal(recipient), { ...share, device: control }),
-      ).toBe(false);
-      expect(yield* DeviceResources.change(principal(owner), { ...share, enabled: false })).toBe(
-        true,
-      );
-      expect(yield* DeviceResources.visibleProviders(recipient, providers)).toEqual([]);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Sqlite.layerMemory,
-          ConfigProvider.layer(
-            ConfigProvider.fromEnv({
-              env: {
-                T3CODE_DEVICE_RESOURCE_ACL: "true",
-                T3CODE_DEVICE_RESOURCE_CREATABLE_MODELS:
-                  '[{"instanceId":"second","modelId":"same-model"}]',
-              },
-            }),
-          ),
-        ),
+it.effect("only creators can grant runnable models and failed batches roll back", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const admin = AuthSessionId.make("admin");
+    const recipient = AuthSessionId.make("recipient");
+    const otherDevice = AuthSessionId.make("other");
+    const issued = yield* DateTime.now;
+    const now = DateTime.formatIso(issued);
+    const expires = DateTime.formatIso(DateTime.add(issued, { days: 1 }));
+    const subject = DeviceResources.resourceDeviceSubject;
+    const adminSubject = "administrative-bootstrap";
+    for (const [sessionId, sessionSubject] of [
+      [admin, adminSubject],
+      [recipient, subject],
+      [otherDevice, subject],
+    ]) {
+      yield* sql`
+        INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+        VALUES (${sessionId}, ${sessionSubject}, '["access:write"]', 'browser-session-cookie', ${now}, ${expires})
+      `;
+    }
+    const adminPrincipal = {
+      sessionId: admin,
+      subject: adminSubject,
+      scopes: new Set([AuthAccessWriteScope]),
+    };
+    const devicePrincipal = {
+      sessionId: recipient,
+      subject,
+      scopes: new Set([AuthAccessWriteScope]),
+    };
+    const catalog = [provider("first"), { ...provider("second"), displayName: "Replay demo" }];
+    const available = [catalog[1]!];
+    yield* DeviceResources.registerCatalog(catalog);
+    const snapshot = yield* DeviceResources.read(adminPrincipal, catalog, available);
+    expect(snapshot.resources.find((item) => item.instanceId === "first")?.model?.grantable).toBe(
+      false,
+    );
+    const resource = snapshot.resources.find((item) => item.instanceId === "second")!;
+    expect(resource).toMatchObject({
+      name: "Same model",
+      model: { id: "same-model", providerName: "Replay demo", grantable: true },
+    });
+    const grant = { action: "share", key: resource.key, device: recipient, enabled: true } as const;
+    expect(yield* DeviceResources.change(adminPrincipal, grant, [])).toBe(false);
+    const otherAdmin = AuthSessionId.make("other-admin");
+    yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+      VALUES (${otherAdmin}, ${adminSubject}, '["access:write"]', 'browser-session-cookie', ${now}, ${expires})`;
+    const second = { ...adminPrincipal, sessionId: otherAdmin };
+    expect(yield* DeviceResources.change(second, grant, available)).toBe(false);
+    expect((yield* DeviceResources.read(second, catalog, available)).resources).toEqual([]);
+    const third = provider("third");
+    const instance = { driver: third.driver };
+    yield* DeviceResources.recordProviderEdit(otherAdmin, third.instanceId, undefined, instance);
+    yield* DeviceResources.registerCatalog([third]);
+    const created = (yield* DeviceResources.read(second, [third])).resources[0]!;
+    expect(created).toMatchObject({ owner: otherAdmin, canManage: true });
+    expect(
+      yield* DeviceResources.change(adminPrincipal, { ...grant, key: created.key }, [third]),
+    ).toBe(false);
+    yield* DeviceResources.recordProviderEdit(otherAdmin, third.instanceId, instance, undefined);
+    expect((yield* DeviceResources.read(second, [third])).resources).toEqual([]);
+    expect(
+      yield* DeviceResources.change(
+        adminPrincipal,
+        {
+          action: "batch",
+          changes: [grant, { ...grant, key: -1 }],
+        },
+        available,
       ),
-    ),
+    ).toBe(false);
+    expect(yield* DeviceResources.visibleProviders(recipient, catalog)).toEqual([]);
+    expect(yield* DeviceResources.change(adminPrincipal, grant, available)).toBe(true);
+    expect(
+      (yield* DeviceResources.visibleProviders(recipient, catalog)).map((item) => item.instanceId),
+    ).toEqual(["second"]);
+
+    expect((yield* DeviceResources.read(devicePrincipal, catalog)).resources[0]?.canManage).toBe(
+      false,
+    );
+    expect(
+      yield* DeviceResources.change(devicePrincipal, { ...grant, device: otherDevice }, available),
+    ).toBe(false);
+    expect(
+      yield* DeviceResources.change(
+        devicePrincipal,
+        { action: "public", key: resource.key, enabled: true },
+        available,
+      ),
+    ).toBe(false);
+    expect(yield* DeviceResources.change(adminPrincipal, { ...grant, enabled: false })).toBe(true);
+    expect(yield* DeviceResources.visibleProviders(recipient, catalog)).toEqual([]);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

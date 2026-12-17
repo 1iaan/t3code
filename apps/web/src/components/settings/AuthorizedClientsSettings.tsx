@@ -59,7 +59,6 @@ import {
   type ServerClientSessionRecord,
   type ServerPairingLinkRecord,
 } from "~/environments/primary";
-import { useEnvironmentQuery } from "~/state/query";
 import { authEnvironment } from "~/state/auth";
 import { readEnvironmentScope } from "~/state/session";
 import { useManagedPolicy, usePrimaryManagedPolicy } from "~/state/managedPolicy";
@@ -599,6 +598,7 @@ type AuthorizedClientsHeaderActionProps = {
   isRevokingOtherClients: boolean;
   onRevokeOtherClients: () => void;
   delegatableScopes: ReadonlyArray<AuthEnvironmentScope>;
+  resourcePairing?: boolean;
 };
 
 export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderAction({
@@ -608,6 +608,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   isRevokingOtherClients,
   onRevokeOtherClients,
   delegatableScopes,
+  resourcePairing = false,
 }: AuthorizedClientsHeaderActionProps) {
   const gt = useGT();
   const m = useMessages();
@@ -625,11 +626,6 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   const [pairingScopes, setPairingScopes] = useState<ReadonlyArray<AuthGrantScope>>([
     ...AuthStandardClientScopes,
   ]);
-  const resources = useEnvironmentQuery(
-    dialogOpen ? authEnvironment.resources({ environmentId, input: null }) : null,
-  );
-  const [resourceKeys, setResourceKeys] = useState<number[]>([]);
-  const resourcePairing = resources.data?.codexTestEnabled !== undefined;
   const selectedScopes = pairingScopes.filter((scope) => delegatableScopes.includes(scope));
   const terminalSelected = !resourcePairing && selectedScopes.includes(AuthTerminalOperateScope);
   const relayAdminSelected = !resourcePairing && selectedScopes.includes(AuthRelayConfigureScope);
@@ -640,7 +636,6 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     if (!open) {
       pairingDialogSessionRef.current += 1;
       setPairingLabel("");
-      setResourceKeys([]);
       setPairingScopes(
         AuthStandardClientScopes.filter((scope) => delegatableScopes.includes(scope)),
       );
@@ -660,7 +655,6 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     const result = await createPairingCredential({
       environmentId,
       input: {
-        ...(resourcePairing ? { resourceKeys } : {}),
         ...(trimmedLabel ? { label: trimmedLabel } : {}),
         scopes: selectedScopes,
       },
@@ -853,45 +847,11 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                 </p>
               ) : null}
             </section>
-            {resources.error ? <p role="alert">{resources.error}</p> : null}
-            <section className={resourcePairing ? "grid gap-3" : "hidden"}>
-              <h3>
-                <T>Resource access</T>
-              </h3>
-              {Array.from(new Set(resources.data?.resources.map((r) => r.instanceId))).map(
-                (instance) => (
-                  <fieldset key={instance} className="grid gap-1">
-                    <legend className="font-medium">{instance || gt`Workspaces`}</legend>
-                    {resources.data?.resources
-                      .filter((r) => r.instanceId === instance)
-                      .map((resource) => (
-                        <label key={resource.key} className="flex items-center gap-2">
-                          <Checkbox
-                            checked={resource.publicModel || resourceKeys.includes(resource.key)}
-                            disabled={resource.publicModel || isCreatingPairingLink}
-                            onCheckedChange={(checked) =>
-                              setResourceKeys((keys) =>
-                                checked
-                                  ? [...keys, resource.key]
-                                  : keys.filter((k) => k !== resource.key),
-                              )
-                            }
-                          />
-                          {resource.name}{" "}
-                          {resource.publicModel ? gt`Available to all paired devices` : null}
-                        </label>
-                      ))}
-                  </fieldset>
-                ),
-              )}
-              <p className="text-xs">
-                {gt`Selected resources`} ·{" "}
-                {resources.data?.resources
-                  .filter((r) => resourceKeys.includes(r.key))
-                  .map((r) => [r.instanceId, r.name].filter(Boolean).join(" / "))
-                  .join(", ") || gt`None`}
+            {resourcePairing ? (
+              <p className="text-xs text-muted-foreground">
+                <T>After pairing, choose workspaces and models under Device resource access.</T>
               </p>
-            </section>
+            ) : null}
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button

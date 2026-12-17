@@ -1,11 +1,11 @@
 import {
   AuthAccessWriteScope,
-  AuthOrchestrationOperateScope,
-  AuthResourceModel,
+  PROVIDER_DISPLAY_NAMES,
   type AuthResourceChange,
   type AuthResourceSnapshot,
   type EnvironmentSessionPrincipalShape,
   type ServerProvider,
+  type ProviderInstanceConfig,
 } from "@t3tools/contracts";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
@@ -21,84 +21,84 @@ export const resourceMode = Config.Boolean("T3CODE_DEVICE_RESOURCE_ACL").pipe(
   Config.withDefault(false),
 );
 
+const administratorSubjects = [
+  "administrative-bootstrap",
+  "desktop-bootstrap",
+  "reusable-dev-token",
+  "reusable-dev-token-child",
+];
+
 export const isAdministrator = (principal: Principal) =>
-  principal.scopes.has(AuthAccessWriteScope) &&
-  [
-    "administrative-bootstrap",
-    "desktop-bootstrap",
-    "reusable-dev-token",
-    "reusable-dev-token-child",
-  ].includes(principal.subject);
+  principal.scopes.has(AuthAccessWriteScope) && administratorSubjects.includes(principal.subject);
 
 const encodeModelKeys = Schema.encodeSync(
   Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
 );
 const decodeGrantIds = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
-const creatableModelsConfig = Config.schema(
-  Schema.fromJsonString(Schema.Array(AuthResourceModel)),
-  "T3CODE_DEVICE_RESOURCE_CREATABLE_MODELS",
-).pipe(Config.withDefault([]));
-
-const configuredModelCreations = Effect.gen(function* () {
-  return (yield* resourceMode) ? yield* creatableModelsConfig : [];
-});
-
-const sameModel = (instanceId: string, slug: string, model: AuthResourceModel) =>
-  instanceId === model.instanceId && slug === model.modelId;
-
-const canCreateModel = (principal: Principal) =>
-  isAdministrator(principal) ||
-  (principal.scopes.has(AuthOrchestrationOperateScope) &&
-    (principal.subject === resourceDeviceSubject || principal.subject === legacyPairedSubject));
-
-const modelCreationChoices = (providers: ReadonlyArray<ServerProvider>) =>
-  configuredModelCreations.pipe(
-    Effect.map((configured) =>
-      providers.flatMap((provider) =>
-        provider.enabled
-          ? provider.models
-              .filter((model) =>
-                configured.some((entry) => sameModel(provider.instanceId, model.slug, entry)),
-              )
-              .map((model) => ({
-                instanceId: provider.instanceId,
-                modelId: model.slug,
-                providerName: provider.displayName ?? provider.instanceId,
-                name: model.name,
-              }))
-          : [],
-      ),
-    ),
+function customSlugs(instance: ProviderInstanceConfig | undefined) {
+  const config = instance?.config;
+  if (
+    !config ||
+    typeof config !== "object" ||
+    !("customModels" in config) ||
+    !Array.isArray(config.customModels)
+  )
+    return new Set<string>();
+  return new Set<string>(
+    config.customModels.flatMap((model) => {
+      const slug = typeof model === "string" ? model : model?.slug;
+      return typeof slug === "string" && slug.trim() ? [slug.trim()] : [];
+    }),
   );
+}
 
-const creatableModelsForDevice = Effect.fn("DeviceResources.creatableModels")(function* (
-  principal: Principal,
-  providers: ReadonlyArray<ServerProvider>,
+// Called by the authenticated settings writer. Reading the model catalog cannot claim ownership.
+export const recordProviderEdit = Effect.fn("DeviceResources.recordProviderEdit")(function* (
+  creator: string,
+  instanceId: string,
+  previous: ProviderInstanceConfig | undefined,
+  next: ProviderInstanceConfig | undefined,
 ) {
-  if (!canCreateModel(principal)) return [];
-  const configured = yield* modelCreationChoices(providers);
-  if (configured.length === 0) return [];
   const sql = yield* SqlClient.SqlClient;
-  const existing = yield* sql<AuthResourceModel>`
-    SELECT provider_instance_id AS instanceId, resource_id AS modelId
-    FROM auth_resources WHERE kind = 'model'
-  `;
-  return configured.filter(
-    (model) => !existing.some((entry) => sameModel(model.instanceId, model.modelId, entry)),
-  );
+  if (!next || (previous && previous.driver !== next.driver)) {
+    yield* sql`DELETE FROM auth_resources WHERE kind='model' AND provider_instance_id=${instanceId}`;
+    yield* sql`DELETE FROM auth_model_creators WHERE instance_id=${instanceId}`;
+    if (!next) return;
+  }
+  if (!previous || previous.driver !== next.driver) {
+    yield* sql`INSERT INTO auth_model_creators VALUES (${instanceId}, '', ${creator}) ON CONFLICT DO NOTHING`;
+  }
+  const before = customSlugs(previous?.driver === next.driver ? previous : undefined);
+  const after = customSlugs(next);
+  for (const slug of before) {
+    if (after.has(slug)) continue;
+    yield* sql`DELETE FROM auth_resources WHERE kind='model' AND provider_instance_id=${instanceId} AND resource_id=${slug}`;
+    yield* sql`DELETE FROM auth_model_creators WHERE instance_id=${instanceId} AND model_id=${slug}`;
+  }
+  for (const slug of after) {
+    if (!before.has(slug))
+      yield* sql`INSERT INTO auth_model_creators VALUES (${instanceId}, ${slug}, ${creator}) ON CONFLICT DO NOTHING`;
+  }
 });
 
 export const registerCatalog = Effect.fn("DeviceResources.registerCatalog")(function* (
   providers: ReadonlyArray<ServerProvider>,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const reserved = yield* configuredModelCreations;
+  // Imported and built-in instances have no settings writer. Only an unambiguous
+  // bootstrap owner may manage them. Persist that attribution across later pairings.
+  yield* sql`
+    INSERT INTO auth_model_creators (instance_id, model_id, creator_id)
+    SELECT DISTINCT value ->> 0, '', bootstrap.creator FROM json_each(${encodeModelKeys(providers.map((p) => [p.instanceId, ""] as const))})
+    CROSS JOIN (
+      SELECT min(session_id) AS creator FROM auth_sessions
+      WHERE ${sql.in("subject", administratorSubjects)}
+        AND EXISTS (SELECT 1 FROM json_each(scopes) WHERE value = ${AuthAccessWriteScope})
+      HAVING count(*) = 1
+    ) bootstrap WHERE true ON CONFLICT DO NOTHING
+  `;
   const models = providers.flatMap((provider) =>
-    provider.models
-      .filter(
-        (model) => !reserved.some((entry) => sameModel(provider.instanceId, model.slug, entry)),
-      )
-      .map((model) => [provider.instanceId, model.slug] as const),
+    provider.models.map((model) => [provider.instanceId, model.slug] as const),
   );
   yield* sql`
     INSERT INTO auth_resources (kind, provider_instance_id, resource_id)
@@ -115,9 +115,18 @@ export const codexTestEnabled = Effect.fn("DeviceResources.codexTestEnabled")(fu
   return policy?.enabled === 1;
 });
 
+// Use the same creator resolution for the editor and every mutation, including revocation.
+const creatorProjection = (sql: SqlClient.SqlClient) => sql`
+  SELECT r.*, COALESCE(r.owner_session_id, specific.creator_id, provider.creator_id) AS creator
+  FROM auth_resources r
+  LEFT JOIN auth_model_creators specific ON r.kind='model' AND specific.instance_id=r.provider_instance_id AND specific.model_id=r.resource_id
+  LEFT JOIN auth_model_creators provider ON r.kind='model' AND provider.instance_id=r.provider_instance_id AND provider.model_id=''
+`;
+
 export const read = Effect.fn("DeviceResources.read")(function* (
   principal: Principal,
   providers: ReadonlyArray<ServerProvider> = [],
+  grantableProviders: ReadonlyArray<ServerProvider> = providers,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const admin = isAdministrator(principal);
@@ -132,47 +141,80 @@ export const read = Effect.fn("DeviceResources.read")(function* (
     grants: string;
   }>`
     SELECT r.id AS key, r.kind, r.provider_instance_id AS instanceId,
-      COALESCE(p.title, r.resource_id) AS name, r.owner_session_id AS owner,
+      COALESCE(p.title, r.resource_id) AS name, r.creator AS owner,
       r.public_model AS publicModel,
-      CASE WHEN ${Number(admin)} OR r.owner_session_id = ${principal.sessionId} THEN (
+      CASE WHEN (r.kind = 'workspace' AND ${Number(admin)}) OR r.creator = ${principal.sessionId} THEN (
         SELECT json_group_array(g.session_id) FROM auth_resource_grants g
         JOIN auth_sessions s ON s.session_id = g.session_id
         WHERE g.resource_key = r.id AND s.revoked_at IS NULL AND s.expires_at > ${now}
       ) ELSE '[]' END AS grants
-    FROM auth_resources r LEFT JOIN projection_projects p
+    FROM (${creatorProjection(sql)}) r LEFT JOIN projection_projects p
       ON r.kind = 'workspace' AND p.project_id = r.resource_id
     WHERE (r.kind = 'model' OR (p.project_id IS NOT NULL AND p.deleted_at IS NULL))
-      AND (${Number(admin)} OR r.owner_session_id = ${principal.sessionId} OR r.public_model = 1
+      AND ((r.kind = 'workspace' AND ${Number(admin)}) OR r.creator = ${principal.sessionId} OR r.public_model = 1
         OR EXISTS (SELECT 1 FROM auth_resource_grants g WHERE g.resource_key = r.id
           AND g.session_id = ${principal.sessionId}))
     ORDER BY r.kind, r.provider_instance_id, name, r.id
   `;
-  const canManage = (owner: string | null) => admin || owner === principal.sessionId;
+  const canManage = (row: (typeof rows)[number]) =>
+    (admin && row.kind === "workspace") || row.owner === principal.sessionId;
   const legacyPairs = yield* resourceMode.pipe(Effect.orElseSucceed(() => false));
   const devices =
-    admin || rows.some((row) => canManage(row.owner))
+    admin || rows.some(canManage)
       ? yield* sql<{ id: string; label: string }>`
-        SELECT session_id AS id, COALESCE(client_label, client_browser, client_device_type) AS label
-        FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > ${now}
+        SELECT session_id AS id, COALESCE(NULLIF(client_label,''), client_browser, client_device_type, '') AS label
+        FROM auth_sessions WHERE session_id <> ${principal.sessionId} AND revoked_at IS NULL AND expires_at > ${now}
           AND (subject = ${resourceDeviceSubject} OR (${Number(legacyPairs)} = 1 AND subject = ${legacyPairedSubject})) ORDER BY label, id
       `
       : [];
-  const creatableModels = yield* creatableModelsForDevice(principal, providers);
+  const catalog = new Map<string, ServerProvider>(
+    providers.map((provider) => [provider.instanceId, provider]),
+  );
+  const ranks = new Map<string, Map<string, number>>(
+    grantableProviders.map((provider) => [
+      provider.instanceId,
+      new Map(provider.models.map((model, index) => [model.slug, index])),
+    ]),
+  );
+  const rank = (row: (typeof rows)[number]) => ranks.get(row.instanceId)?.get(row.name);
+  // Keep workspace order and match the provider editor, with retired grants last.
+  const ordered = [...rows].sort(
+    (a, b) =>
+      a.kind.localeCompare(b.kind) ||
+      a.instanceId.localeCompare(b.instanceId) ||
+      (rank(a) ?? Number.MAX_SAFE_INTEGER) - (rank(b) ?? Number.MAX_SAFE_INTEGER),
+  );
   return {
     administrator: admin,
-    ...(creatableModels.length === 0 ? {} : { creatableModels }),
     ...(admin && legacyPairs ? { codexTestEnabled: yield* codexTestEnabled() } : {}),
     devices,
-    resources: rows.map((row) => ({
-      key: row.key,
-      kind: row.kind,
-      instanceId: row.instanceId,
-      name: row.name,
-      owner: row.owner,
-      publicModel: row.publicModel === 1,
-      canManage: canManage(row.owner),
-      grants: decodeGrantIds(row.grants),
-    })),
+    resources: ordered.map((row) => {
+      const provider = catalog.get(row.instanceId);
+      const catalogModel = provider?.models.find((model) => model.slug === row.name);
+      return {
+        key: row.key,
+        kind: row.kind,
+        instanceId: row.instanceId,
+        name: catalogModel?.name ?? row.name,
+        ...(row.kind === "model"
+          ? {
+              model: {
+                id: row.name,
+                providerName: provider
+                  ? (provider.displayName ??
+                    PROVIDER_DISPLAY_NAMES[provider.driver] ??
+                    row.instanceId)
+                  : row.instanceId,
+                grantable: canManage(row) && rank(row) !== undefined,
+              },
+            }
+          : {}),
+        owner: canManage(row) ? row.owner : null,
+        publicModel: row.publicModel === 1,
+        canManage: canManage(row),
+        grants: decodeGrantIds(row.grants),
+      };
+    }),
   } satisfies AuthResourceSnapshot;
 });
 
@@ -183,57 +225,76 @@ export const change = Effect.fn("DeviceResources.change")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const admin = isAdministrator(principal);
-  return yield* sql.withTransaction(
-    Effect.gen(function* () {
-      const now = DateTime.formatIso(yield* DateTime.now);
-      const [session] = yield* sql`SELECT 1 FROM auth_sessions
+  return yield* sql
+    .withTransaction(
+      Effect.gen(function* () {
+        const now = DateTime.formatIso(yield* DateTime.now);
+        const [session] = yield* sql`SELECT 1 FROM auth_sessions
         WHERE session_id = ${principal.sessionId} AND revoked_at IS NULL AND expires_at > ${now}
           AND (subject = ${principal.subject}
             OR (subject = ${legacyPairedSubject} AND ${principal.subject} = ${resourceDeviceSubject}))`;
-      if (!session) return false;
+        if (!session) return false;
 
-      if (input.action === "codex-test") {
-        if (!admin || !(yield* resourceMode.pipe(Effect.orElseSucceed(() => false)))) return false;
-        yield* sql`UPDATE auth_resource_policy SET codex_test_enabled = ${Number(input.enabled)} WHERE singleton = 1`;
+        if (input.action === "codex-test") {
+          if (!admin || !(yield* resourceMode.pipe(Effect.orElseSucceed(() => false))))
+            return false;
+          yield* sql`UPDATE auth_resource_policy SET codex_test_enabled = ${Number(input.enabled)} WHERE singleton = 1`;
+          return true;
+        }
+        const legacyPairs = yield* resourceMode.pipe(Effect.orElseSucceed(() => false));
+        const edits = input.action === "batch" ? input.changes : [input];
+        for (const edit of edits) {
+          if (!(yield* applyEdit(edit))) return yield* Effect.fail({ _tag: "EditDenied" as const });
+        }
         return true;
-      }
-      if (input.action === "create-model") {
-        if (!canCreateModel(principal)) return false;
-        const allowed = (yield* modelCreationChoices(providers)).some((model) =>
-          sameModel(input.instanceId, input.modelId, model),
-        );
-        if (!allowed) return false;
-        const rows = yield* sql`
-          INSERT INTO auth_resources (kind, provider_instance_id, resource_id, owner_session_id)
-          VALUES ('model', ${input.instanceId}, ${input.modelId}, ${principal.sessionId})
-          ON CONFLICT DO NOTHING RETURNING id
-        `;
-        return rows.length === 1;
-      }
-      const resource = yield* sql`SELECT 1 FROM auth_resources WHERE id = ${input.key}
-      AND (${Number(admin)} OR owner_session_id = ${principal.sessionId})`;
-      if (!resource.length) return false;
-      if (input.action === "public") {
-        if (!admin) return false;
-        const rows = yield* sql`UPDATE auth_resources SET public_model = ${Number(input.enabled)}
+
+        function* applyEdit(input: (typeof edits)[number]) {
+          const [resource] = yield* sql<{
+            kind: "workspace" | "model";
+            instanceId: string;
+            modelId: string;
+            creator: string | null;
+          }>`
+        SELECT kind, provider_instance_id AS instanceId, resource_id AS modelId, creator FROM (${creatorProjection(sql)})
+        WHERE id = ${input.key}
+          AND (creator = ${principal.sessionId} OR (kind = 'workspace' AND ${Number(admin)}))
+      `;
+          if (!resource) return false;
+          if (
+            resource.kind === "model" &&
+            input.enabled &&
+            !providers.some(
+              (provider) =>
+                provider.instanceId === resource.instanceId &&
+                provider.models.some((model) => model.slug === resource.modelId),
+            )
+          )
+            return false;
+          if (input.action === "public") {
+            if (!admin) return false;
+            const rows =
+              yield* sql`UPDATE auth_resources SET public_model = ${Number(input.enabled)}
         WHERE id = ${input.key} AND kind = 'model' RETURNING id`;
-        return rows.length === 1;
-      }
-      const legacyPairs = yield* resourceMode.pipe(Effect.orElseSucceed(() => false));
-      const target = yield* sql`SELECT 1 FROM auth_sessions WHERE session_id = ${input.device}
+            return rows.length === 1;
+          }
+          if (input.device === resource.creator || input.device === principal.sessionId)
+            return false;
+          const target = yield* sql`SELECT 1 FROM auth_sessions WHERE session_id = ${input.device}
       AND (subject = ${resourceDeviceSubject} OR (${Number(legacyPairs)} = 1 AND subject = ${legacyPairedSubject}))
       AND revoked_at IS NULL AND expires_at > ${now}`;
-      if (!target.length) return false;
-      if (input.enabled) {
-        yield* sql`INSERT INTO auth_resource_grants (session_id, resource_key)
+          if (!target.length) return false;
+          if (input.enabled) {
+            yield* sql`INSERT INTO auth_resource_grants (session_id, resource_key)
         VALUES (${input.device}, ${input.key}) ON CONFLICT DO NOTHING`;
-      } else {
-        yield* sql`DELETE FROM auth_resource_grants WHERE session_id = ${input.device}
+          } else {
+            yield* sql`DELETE FROM auth_resource_grants WHERE session_id = ${input.device}
         AND resource_key = ${input.key}`;
-      }
-      return true;
-    }),
-  );
+          }
+          return true;
+        }
+      }),
+    )
+    .pipe(Effect.catchTags({ EditDenied: () => Effect.succeed(false) }));
 });
 
 const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(function* (

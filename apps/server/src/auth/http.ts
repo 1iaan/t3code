@@ -543,13 +543,15 @@ export const layer = HttpApiBuilder.group(
             const principal = yield* EnvironmentAuthenticatedPrincipal;
             const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
             const providers = Option.isSome(registry) ? yield* registry.value.getProviders : [];
-            if (Resources.isAdministrator(principal)) yield* Resources.registerCatalog(providers);
-            return yield* Resources.read(principal, providers);
+            const grantable =
+              providers.length > 0 ? yield* DeviceExecution.grantableProviders(providers) : [];
+            if (Resources.isAdministrator(principal) && grantable.length > 0)
+              yield* Resources.registerCatalog(grantable);
+            return yield* Resources.read(principal, providers, grantable);
           },
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.catchTags({
             SqlError: (error) => failEnvironmentInternal("internal_error", error),
-            ConfigError: (error) => failEnvironmentInternal("internal_error", error),
           }),
         ),
       )
@@ -560,21 +562,29 @@ export const layer = HttpApiBuilder.group(
             const principal = yield* EnvironmentAuthenticatedPrincipal;
             const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
             const providers =
-              args.payload.action === "create-model" && Option.isSome(registry)
-                ? yield* registry.value.getProviders
+              args.payload.action !== "codex-test" &&
+              (args.payload.action === "batch"
+                ? args.payload.changes.some((edit) => edit.enabled)
+                : args.payload.enabled) &&
+              Option.isSome(registry)
+                ? yield* DeviceExecution.grantableProviders(yield* registry.value.getProviders)
                 : [];
             if (!(yield* Resources.change(principal, args.payload, providers))) {
               return yield* new EnvironmentHttpForbiddenError({
                 message: "Resource sharing denied.",
               });
             }
-            if ("enabled" in args.payload && !args.payload.enabled) yield* cancelRevokedQueue;
+            if (
+              args.payload.action === "batch"
+                ? args.payload.changes.some((edit) => !edit.enabled)
+                : !args.payload.enabled
+            )
+              yield* cancelRevokedQueue;
             return true;
           },
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.catchTags({
             SqlError: (error) => failEnvironmentInternal("internal_error", error),
-            ConfigError: (error) => failEnvironmentInternal("internal_error", error),
           }),
         ),
       )
@@ -584,19 +594,6 @@ export const layer = HttpApiBuilder.group(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.identifier);
             const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
-            if (args.payload.purpose !== "peer-link" && args.payload.resourceKeys !== undefined) {
-              if (!Resources.isAdministrator(session)) {
-                return yield* new EnvironmentHttpForbiddenError({
-                  message: "Resource pairing requires the administrator.",
-                });
-              }
-              if (
-                args.payload.access ||
-                new Set(args.payload.resourceKeys).size !== args.payload.resourceKeys.length
-              ) {
-                return yield* failEnvironmentInvalidRequest("invalid_resource_selection");
-              }
-            }
             const delegatedScopes = args.payload.access
               ? mcpClientScopes(args.payload.access)
               : (args.payload.scopes ?? AuthStandardClientScopes);

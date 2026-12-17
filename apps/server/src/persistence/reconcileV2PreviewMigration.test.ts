@@ -114,6 +114,8 @@ describe("V2 preview upgrade", () => {
         [133, "StripStoredToolOutputImageBytes"],
         [134, "DeviceResourceGrants"],
         [135, "DeviceCodexTestPolicy"],
+        [136, "DropPairingResourceSelections"],
+        [137, "ModelCreators"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);

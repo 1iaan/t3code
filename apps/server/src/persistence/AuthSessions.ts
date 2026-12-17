@@ -45,7 +45,6 @@ export const AuthSessionRecord = Schema.Struct({
 export type AuthSessionRecord = typeof AuthSessionRecord.Type;
 
 export const CreateAuthSessionInput = Schema.Struct({
-  resourcePairingLinkId: Schema.optionalKey(Schema.String),
   sessionId: AuthSessionId,
   subject: Schema.String,
   scopes: AuthEnvironmentScopes,
@@ -231,7 +230,6 @@ export const make = Effect.gen(function* () {
       execute: (input) =>
         sql`
         INSERT INTO auth_sessions (
-          pairing_link_id,
           session_id,
           subject,
           scopes,
@@ -248,7 +246,6 @@ export const make = Effect.gen(function* () {
           proof_key_thumbprint
         )
         VALUES (
-          ${input.resourcePairingLinkId ?? null},
           ${input.sessionId},
           ${input.subject},
           ${JSON.stringify(input.scopes)},

@@ -1,3 +1,4 @@
+import { DeviceCodexTestingSettings } from "./DeviceCodexTestingSettings";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -335,6 +336,12 @@ export function ProviderSettingsPanel(target: ProviderSettingsTarget) {
         key={`${target.environmentId ?? ""}:${target.instanceId ?? ""}`}
         {...target}
       />
+      {target.scoped && target.environmentId && !target.instanceId && !target.projectIds?.length ? (
+        <DeviceCodexTestingSettings
+          key={target.environmentId}
+          environmentId={target.environmentId}
+        />
+      ) : null}
     </SettingsPageContainer>
   );
 }

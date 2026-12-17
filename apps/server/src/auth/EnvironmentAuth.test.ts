@@ -129,7 +129,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           ),
         ),
     );
-    it.effect("binds a saved model selection to exactly one session and provider instance", () =>
+    it.effect("pairs once without model grants", () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -137,36 +137,38 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const rows = yield* sql<{ id: number }>`INSERT INTO auth_resources
           (kind, provider_instance_id, resource_id) VALUES ('model','account-a','same'),('model','account-b','same')
           RETURNING id`;
-        const selected = rows[0]!.id;
-        const link = yield* auth.issuePairingCredential({ resourceKeys: [selected] });
+        const key = rows[0]!.id;
+        const link = yield* auth.issuePairingCredential();
+        const mcp = yield* auth
+          .consumeMcpApprovalCode(link.credential, "read-only")
+          .pipe(Effect.result);
+        expect(mcp._tag).toBe("Failure");
         const redeem = auth
           .createBrowserSession(link.credential, requestMetadata)
           .pipe(Effect.result);
         const results = yield* Effect.all([redeem, redeem], { concurrency: 2 });
-        const winners = results.flatMap((r) => (r._tag === "Success" ? [r.success] : []));
+        const winners = results.flatMap((result) =>
+          result._tag === "Success" ? [result.success] : [],
+        );
         expect(winners).toHaveLength(1);
         const device = yield* sessions.verify(winners[0]!.sessionToken);
+        expect(device.subject).toBe(DeviceResources.resourceDeviceSubject);
         const principal = { ...device, scopes: new Set(device.scopes) };
-        const snapshot = yield* DeviceResources.read(principal);
-        expect(snapshot.resources.map((r) => r.key)).toEqual([selected]);
-        expect(snapshot.resources[0]?.canManage).toBe(false);
-        expect(snapshot.devices).toEqual([]);
+        expect((yield* DeviceResources.read(principal)).resources).toEqual([]);
         expect(
-          yield* DeviceResources.change(principal, {
-            key: selected,
-            action: "public",
-            enabled: true,
-          }),
+          yield* DeviceResources.change(principal, { key, action: "public", enabled: true }),
         ).toBe(false);
-        yield* auth.revokeSession(device.sessionId);
-        const replacement = yield* auth.issuePairingCredential({ resourceKeys: [] });
-        const fresh = yield* auth.createBrowserSession(replacement.credential, requestMetadata);
-        const verified = yield* sessions.verify(fresh.sessionToken);
-        expect(
-          (yield* DeviceResources.read({ ...verified, scopes: new Set(verified.scopes) }))
-            .resources,
-        ).toEqual([]);
-      }).pipe(Effect.provide(layerEnvironmentAuth())),
+      }).pipe(
+        Effect.provide(
+          layerEnvironmentAuth().pipe(
+            Layer.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { T3CODE_DEVICE_RESOURCE_ACL: "true" } }),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
 
     it.effect("exchanges the reusable dev token for a local scoped OAuth session", () =>

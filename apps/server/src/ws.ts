@@ -299,7 +299,7 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as Schedule from "effect/Schedule";
 import * as DeviceShell from "./orchestration-v2/DeviceShell.ts";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 import * as DeviceExecution from "./auth/DeviceExecution.ts";
 import {
   attachmentThread,
@@ -308,6 +308,8 @@ import {
   visibleProviders,
   workspaceIds,
   resourceDeviceSubject,
+  recordProviderEdit,
+  resourceMode,
 } from "./auth/DeviceResources.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
@@ -4047,9 +4049,39 @@ export const layerWsRpc = (
                 )
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
+            const trackCreators =
+              (providerInstanceMutation || patch.providerInstances) &&
+              (yield* resourceMode.pipe(Effect.orElseSucceed(() => false)));
+            const previous = trackCreators
+              ? (yield* serverSettings.getSettings).providerInstances
+              : undefined;
             const settings = yield* providerInstanceMutation === undefined
               ? serverSettings.updateSettings(nextPatch)
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
+            if (previous) {
+              const ids = providerInstanceMutation
+                ? [providerInstanceMutation.instanceId]
+                : Array.from(
+                    new Set([...Object.keys(previous), ...Object.keys(settings.providerInstances)]),
+                  );
+              yield* sql
+                .withTransaction(
+                  Effect.forEach(
+                    ids,
+                    (id) => {
+                      const key = ProviderInstanceId.make(id);
+                      return recordProviderEdit(
+                        currentSessionId,
+                        id,
+                        previous[key],
+                        settings.providerInstances[key],
+                      );
+                    },
+                    { discard: true },
+                  ),
+                )
+                .pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+            }
             const redacted = ServerSettings.redactServerSettingsForClient(settings, settingsClient);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST

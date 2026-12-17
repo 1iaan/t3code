@@ -511,30 +511,22 @@ export const AuthRevokeConnectDeviceResult = Schema.Struct({
 });
 export type AuthRevokeConnectDeviceResult = typeof AuthRevokeConnectDeviceResult.Type;
 
-export const AuthResourceModel = Schema.Struct({
-  instanceId: TrimmedNonEmptyString,
-  modelId: TrimmedNonEmptyString,
-});
-export type AuthResourceModel = typeof AuthResourceModel.Type;
-
 export const AuthResourceSnapshot = Schema.Struct({
   administrator: Schema.Boolean,
   codexTestEnabled: Schema.optionalKey(Schema.Boolean),
-  creatableModels: Schema.optionalKey(
-    Schema.Array(
-      Schema.Struct({
-        ...AuthResourceModel.fields,
-        providerName: Schema.String,
-        name: Schema.String,
-      }),
-    ),
-  ),
   resources: Schema.Array(
     Schema.Struct({
       key: Schema.Int,
       kind: Schema.Literals(["workspace", "model"]),
       instanceId: Schema.String,
       name: Schema.String,
+      model: Schema.optionalKey(
+        Schema.Struct({
+          id: Schema.String,
+          providerName: Schema.String,
+          grantable: Schema.Boolean,
+        }),
+      ),
       owner: Schema.NullOr(Schema.String),
       publicModel: Schema.Boolean,
       canManage: Schema.Boolean,
@@ -544,7 +536,7 @@ export const AuthResourceSnapshot = Schema.Struct({
   devices: Schema.Array(Schema.Struct({ id: Schema.String, label: Schema.String })),
 });
 export type AuthResourceSnapshot = typeof AuthResourceSnapshot.Type;
-export const AuthResourceChange = Schema.Union([
+const ResourceEdit = Schema.Union([
   Schema.Struct({
     action: Schema.Literal("share"),
     key: Schema.Int,
@@ -552,13 +544,18 @@ export const AuthResourceChange = Schema.Union([
     enabled: Schema.Boolean,
   }),
   Schema.Struct({ action: Schema.Literal("public"), key: Schema.Int, enabled: Schema.Boolean }),
+]);
+export const AuthResourceChange = Schema.Union([
+  ResourceEdit,
+  Schema.Struct({
+    action: Schema.Literal("batch"),
+    changes: Schema.Array(ResourceEdit).pipe(
+      Schema.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
+    ),
+  }),
   Schema.Struct({ action: Schema.Literal("codex-test"), enabled: Schema.Boolean }),
-  Schema.Struct({ action: Schema.Literal("create-model"), ...AuthResourceModel.fields }),
 ]);
 export type AuthResourceChange = typeof AuthResourceChange.Type;
-
-export const AuthResourceKeys = Schema.Array(Schema.Int.check(Schema.isGreaterThan(0)));
-export type AuthResourceKeys = typeof AuthResourceKeys.Type;
 
 const pairingCredentialFields = {
   label: Schema.optionalKey(TrimmedNonEmptyString),
@@ -575,7 +572,6 @@ export const AuthCreatePairingCredentialInput = Schema.Union([
      * read off a plain-HTTP network is useless to anyone else. Hosts advertise `sessionKeyPairing`.
      */
     bindToSessionKey: Schema.optionalKey(Schema.Literal(true)),
-    resourceKeys: Schema.optionalKey(AuthResourceKeys),
   }),
   Schema.Struct({
     ...pairingCredentialFields,
@@ -586,6 +582,7 @@ export const AuthCreatePairingCredentialInput = Schema.Union([
 export type AuthCreatePairingCredentialInput = typeof AuthCreatePairingCredentialInput.Type;
 
 export const AuthSessionState = Schema.Struct({
+  resourceRole: Schema.optionalKey(Schema.Literals(["administrator", "device"])),
   authenticated: Schema.Boolean,
   auth: ServerAuthDescriptor,
   scopes: Schema.optionalKey(AuthEnvironmentScopes),

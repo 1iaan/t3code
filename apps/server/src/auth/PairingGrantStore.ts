@@ -6,7 +6,6 @@ import {
   type AuthEnvironmentScope,
   type AuthMcpClientAccess,
   type AuthPairingLink,
-  type AuthResourceKeys,
   mcpApprovalCode,
   PAIRING_CODE_ALPHABET,
   PAIRING_CODE_LENGTH,
@@ -36,7 +35,6 @@ import * as AuthConnectDevices from "../persistence/AuthConnectDevices.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
 
 export interface BootstrapGrant {
-  readonly resourcePairingLinkId?: string;
   readonly method: ServerAuthBootstrapMethod;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly subject: string;
@@ -250,7 +248,6 @@ export class PairingGrantStore extends Context.Service<
   PairingGrantStore,
   {
     readonly issueOneTimeToken: (input?: {
-      readonly resourceKeys?: AuthResourceKeys;
       readonly ttl?: Duration.Duration;
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly subject?: string;
@@ -494,7 +491,6 @@ const make = Effect.gen(function* () {
         id,
         credential,
         method: "one-time-token",
-        ...(input?.resourceKeys ? { resourceKeys: input.resourceKeys } : {}),
         scopes: input?.scopes ?? AuthStandardClientScopes,
         subject,
         label: input?.label ?? null,
@@ -669,7 +665,6 @@ const make = Effect.gen(function* () {
           yield* emitRemoved(consumed.value.id);
         }
         return {
-          ...(consumed.value.resourceScoped ? { resourcePairingLinkId: consumed.value.id } : {}),
           method: consumed.value.method,
           scopes: consumed.value.scopes,
           subject: consumed.value.subject,

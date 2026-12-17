@@ -13,7 +13,6 @@ import {
   type AuthCreatePairingCredentialInput,
   type AuthEnvironmentScope,
   type AuthPairingLink,
-  type AuthResourceKeys,
   type AuthPairingCredentialResult,
   type AuthSessionId,
   type AuthSessionState,
@@ -557,7 +556,6 @@ export class EnvironmentAuth extends Context.Service<
       ServerAuthInvalidCredentialError | ServerAuthInternalError
     >;
     readonly createPairingLink: (input?: {
-      readonly resourceKeys?: AuthResourceKeys;
       readonly ttl?: Duration.Duration;
       readonly label?: string;
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
@@ -1002,6 +1000,14 @@ export const make = Effect.gen(function* () {
           ({
             authenticated: true,
             auth: descriptor,
+            ...(resourcePairing
+              ? {
+                  resourceRole:
+                    session.subject === resourceDeviceSubject
+                      ? ("device" as const)
+                      : ("administrator" as const),
+                }
+              : {}),
             ...authScopeResponse(session.scopes),
             sessionMethod: session.method,
             sessionId: session.sessionId,
@@ -1084,9 +1090,6 @@ export const make = Effect.gen(function* () {
         .issue({
           method: "browser-session-cookie",
           subject: grant.subject,
-          ...(grant.resourcePairingLinkId
-            ? { resourcePairingLinkId: grant.resourcePairingLinkId }
-            : {}),
           scopes: grant.scopes,
           ...(previousSession?.method === "browser-session-cookie"
             ? { replaceSessionId: previousSession.sessionId }
@@ -1111,7 +1114,7 @@ export const make = Effect.gen(function* () {
 
   type ResolvedBootstrapGrant = Pick<
     PairingGrantStore.BootstrapGrant,
-    "scopes" | "subject" | "label" | "resourcePairingLinkId"
+    "scopes" | "subject" | "label"
   > & {
     readonly method: PairingGrantStore.BootstrapGrant["method"] | "reusable-dev-token";
   };
@@ -1244,9 +1247,6 @@ export const make = Effect.gen(function* () {
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
                   subject: grant.subject,
-                  ...(grant.resourcePairingLinkId
-                    ? { resourcePairingLinkId: grant.resourcePairingLinkId }
-                    : {}),
                   scopes: grantedScopes,
                   ...(input?.proofKeyThumbprint
                     ? {
@@ -1293,7 +1293,6 @@ export const make = Effect.gen(function* () {
     function* (input: Parameters<EnvironmentAuth["Service"]["createPairingLink"]>[0]) {
       const createdAt = yield* DateTime.now;
       const issued = yield* bootstrapCredentials.issueOneTimeToken({
-        ...(input?.resourceKeys ? { resourceKeys: input.resourceKeys } : {}),
         scopes: input?.scopes ?? AuthStandardClientScopes,
         subject: input?.subject ?? "one-time-token",
         ...(input?.ttl ? { ttl: input.ttl } : {}),
@@ -1503,11 +1502,6 @@ export const make = Effect.gen(function* () {
     proofKeyThumbprint,
   ) =>
     createPairingLink({
-      ...(input?.purpose !== "peer-link" &&
-      !input?.access &&
-      (resourcePairing || input?.resourceKeys)
-        ? { resourceKeys: input?.resourceKeys ?? [] }
-        : {}),
       ...(proofKeyThumbprint ? { proofKeyThumbprint } : {}),
       scopes: input?.access
         ? mcpClientScopes(input.access)
@@ -1515,9 +1509,7 @@ export const make = Effect.gen(function* () {
       subject:
         input?.purpose === "peer-link" && input.access
           ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${input.access}`
-          : input?.purpose !== "peer-link" &&
-              !input?.access &&
-              (resourcePairing || input?.resourceKeys)
+          : input?.purpose !== "peer-link" && !input?.access && resourcePairing
             ? resourceDeviceSubject
             : "one-time-token",
       ...(input?.label ? { label: input.label } : {}),

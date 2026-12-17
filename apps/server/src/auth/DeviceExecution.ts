@@ -5,6 +5,9 @@ import {
   ThreadId,
   type ModelSelection,
   type ProjectId,
+  type ProviderInstanceConfig,
+  type ProviderInstanceId,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
@@ -13,6 +16,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { usesDeviceCodexSandbox } from "../provider/DeviceCodexSandbox.ts";
@@ -107,37 +111,14 @@ export const revokedQueuedRuns = Effect.fn("DeviceExecution.revokedQueuedRuns")(
   );
 });
 
-export const mayExecute = Effect.fn("DeviceExecution.mayExecute")(function* (
-  input: ExecutionTarget,
+const supportsDeviceProvider = Effect.fn("DeviceExecution.supportsDeviceProvider")(function* (
+  instanceId: ProviderInstanceId,
+  instance: ProviderInstanceConfig | undefined,
 ) {
-  if (!(yield* hasGrants(input))) return false;
-  const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
-  const instance = settings.providerInstances[input.modelSelection.instanceId];
   if (instance === undefined || instance.enabled === false) return false;
   const config = instance.config as Readonly<Record<string, unknown>> | undefined;
   if (instance.driver === "codex") {
-    if (!(yield* usesDeviceCodexSandbox(input.modelSelection.instanceId))) return false;
-    if (config?.setupMode === "managed") return false;
-    const sql = yield* SqlClient.SqlClient;
-    const path = yield* Path.Path;
-    const fs = yield* FileSystem.FileSystem;
-    const projects = yield* sql<{ id: string; root: string }>`
-      SELECT project_id AS id, workspace_root AS root FROM projection_projects WHERE deleted_at IS NULL
-    `;
-    const current = projects.find(({ id }) => id === input.projectId);
-    if (current === undefined) return false;
-    const root = yield* fs.realPath(current.root);
-    const overlap = yield* Effect.findFirst(projects, ({ id, root: otherRoot }) =>
-      id === current.id
-        ? Effect.succeed(false)
-        : fs.realPath(otherRoot).pipe(
-            Effect.orElseSucceed(() => path.resolve(otherRoot)),
-            Effect.map(
-              (other) => isWithinRoot(path, root, other) || isWithinRoot(path, other, root),
-            ),
-          ),
-    );
-    return overlap._tag === "None";
+    return config?.setupMode !== "managed" && (yield* usesDeviceCodexSandbox(instanceId));
   }
   // Device Replay consumes bundled fixtures and makes no client-side tool requests.
   if (instance.driver !== "acpRegistry") return false;
@@ -159,4 +140,71 @@ export const mayExecute = Effect.fn("DeviceExecution.mayExecute")(function* (
     args[0] === script &&
     args[1] === "--device-resource-replay"
   );
+});
+
+export const grantableProviders = Effect.fn("DeviceExecution.grantableProviders")(function* (
+  providers: ReadonlyArray<ServerProvider>,
+) {
+  const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  if (Option.isNone(settingsService)) return [];
+  const settings = yield* settingsService.value.getSettings.pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (!settings) return [];
+  const ready = providers.filter(
+    (provider) =>
+      provider.enabled &&
+      provider.installed &&
+      provider.availability !== "unavailable" &&
+      (provider.status === "ready" || provider.status === "warning") &&
+      provider.auth.status !== "unauthenticated",
+  );
+  const allowed = yield* Effect.filter(ready, (provider) =>
+    supportsDeviceProvider(provider.instanceId, settings.providerInstances[provider.instanceId]),
+  ).pipe(Effect.orElseSucceed(() => []));
+  return allowed.flatMap((provider) => {
+    const hidden = settings.providerModelPreferences?.[provider.instanceId]?.hiddenModels ?? [];
+    const order = new Map(
+      (settings.providerModelPreferences?.[provider.instanceId]?.modelOrder ?? []).map(
+        (slug, index) => [slug, index],
+      ),
+    );
+    const models = provider.models
+      .filter((model) => !hidden.includes(model.slug))
+      .sort((a, b) => (order.get(a.slug) ?? order.size) - (order.get(b.slug) ?? order.size));
+    return models.length > 0 ? [{ ...provider, models }] : [];
+  });
+});
+
+export const mayExecute = Effect.fn("DeviceExecution.mayExecute")(function* (
+  input: ExecutionTarget,
+) {
+  if (!(yield* hasGrants(input))) return false;
+  const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
+  const instanceId = input.modelSelection.instanceId;
+  const instance = settings.providerInstances[instanceId];
+  if (!(yield* supportsDeviceProvider(instanceId, instance))) return false;
+  if (instance?.driver === "codex") {
+    const sql = yield* SqlClient.SqlClient;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const projects = yield* sql<{ id: string; root: string }>`
+      SELECT project_id AS id, workspace_root AS root FROM projection_projects WHERE deleted_at IS NULL
+    `;
+    const current = projects.find(({ id }) => id === input.projectId);
+    if (current === undefined) return false;
+    const root = yield* fs.realPath(current.root);
+    const overlap = yield* Effect.findFirst(projects, ({ id, root: otherRoot }) =>
+      id === current.id
+        ? Effect.succeed(false)
+        : fs.realPath(otherRoot).pipe(
+            Effect.orElseSucceed(() => path.resolve(otherRoot)),
+            Effect.map(
+              (other) => isWithinRoot(path, root, other) || isWithinRoot(path, other, root),
+            ),
+          ),
+    );
+    return overlap._tag === "None";
+  }
+  return true;
 });
