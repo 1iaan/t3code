@@ -40,6 +40,31 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it("limits account management to device-owned instances and rejects global patches", () => {
+    const owned = new Set(["mine"]);
+    const allowed = (method: string, payload: unknown) =>
+      RpcAuthorization.deviceProviderRequest(method, payload, owned);
+    const save = (operation: string, instanceId: string, patch = {}) =>
+      allowed(WS_METHODS.serverUpdateSettings, {
+        patch,
+        providerInstanceMutation: { operation, instanceId, instance: { driver: "codex" } },
+      });
+    expect(save("create", "fresh")).toBe(true);
+    expect(save("create", "fresh", { providerInstances: {} })).toBe(false);
+    for (const operation of ["upsert", "remove"]) {
+      expect(save(operation, "mine")).toBe(true);
+      expect(save(operation, "shared")).toBe(false);
+    }
+    for (const method of [
+      WS_METHODS.providerAuthStart,
+      WS_METHODS.providerAuthLogout,
+      WS_METHODS.providerAuthSubscribe,
+    ]) {
+      expect(allowed(method, { instanceId: "mine" })).toBe(true);
+      expect(allowed(method, { instanceId: "shared" })).toBe(false);
+    }
+  });
+
   it("declares exactly one scope for every RPC in the server group", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
   });

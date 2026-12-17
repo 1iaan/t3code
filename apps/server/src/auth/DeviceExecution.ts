@@ -5,12 +5,8 @@ import {
   ThreadId,
   type ModelSelection,
   type ProjectId,
-  type ProviderInstanceConfig,
-  type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -19,11 +15,11 @@ import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { isSharedCodexInstance } from "../provider/SharedCodex.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
   codexTestEnabled,
+  creatorProjection,
   legacyPairedSubject,
   resourceDeviceSubject,
   resourceMode,
@@ -69,14 +65,14 @@ const hasGrants = Effect.fn("DeviceExecution.hasGrants")(function* (input: Execu
   const sql = yield* SqlClient.SqlClient;
   const now = DateTime.formatIso(yield* DateTime.now);
   const rows = yield* sql<{ count: number }>`
-    SELECT count(*) AS count FROM auth_resources r JOIN auth_sessions s ON s.session_id = ${input.device}
+    SELECT count(*) AS count FROM (${creatorProjection(sql)}) r JOIN auth_sessions s ON s.session_id = ${input.device}
     WHERE s.subject IN (${resourceDeviceSubject}, ${legacyPairedSubject}) AND s.revoked_at IS NULL AND s.expires_at > ${now}
       AND EXISTS (SELECT 1 FROM json_each(s.scopes) WHERE value = ${AuthOrchestrationOperateScope})
       AND ((r.kind = 'workspace' AND r.resource_id = ${input.projectId} AND EXISTS (
           SELECT 1 FROM projection_projects p WHERE p.project_id = r.resource_id AND p.deleted_at IS NULL
         )) OR (r.kind = 'model' AND r.provider_instance_id = ${input.modelSelection.instanceId}
           AND r.resource_id = ${input.modelSelection.model}))
-      AND (r.owner_session_id = s.session_id OR (r.kind = 'model' AND r.public_model = 1)
+      AND (r.creator = s.session_id OR (r.kind = 'model' AND r.public_model = 1)
         OR EXISTS (SELECT 1 FROM auth_resource_grants g
           WHERE g.resource_key = r.id AND g.session_id = s.session_id))
   `;
@@ -111,37 +107,6 @@ export const revokedQueuedRuns = Effect.fn("DeviceExecution.revokedQueuedRuns")(
   );
 });
 
-const supportsDeviceProvider = Effect.fn("DeviceExecution.supportsDeviceProvider")(function* (
-  instanceId: ProviderInstanceId,
-  instance: ProviderInstanceConfig | undefined,
-) {
-  if (instance === undefined || instance.enabled === false) return false;
-  const config = instance.config as Readonly<Record<string, unknown>> | undefined;
-  if (instance.driver === "codex") {
-    return yield* isSharedCodexInstance(instanceId);
-  }
-  // Device Replay consumes bundled fixtures and makes no client-side tool requests.
-  if (instance.driver !== "acpRegistry") return false;
-  const replay = yield* Config.Boolean("T3CODE_DEVICE_RESOURCE_REPLAY").pipe(
-    Config.withDefault(false),
-  );
-  if (!replay) return false;
-
-  const node = yield* HostProcess.ExecutablePath;
-  const script = yield* (yield* Path.Path).fromFileUrl(
-    new URL("../../scripts/dev-replay-agent.ts", import.meta.url),
-  );
-  const args = config?.commandArgs;
-  return (
-    config?.source === "local" &&
-    config.commandPath === node &&
-    Array.isArray(args) &&
-    args.length === 2 &&
-    args[0] === script &&
-    args[1] === "--device-resource-replay"
-  );
-});
-
 export const grantableProviders = Effect.fn("DeviceExecution.grantableProviders")(function* (
   providers: ReadonlyArray<ServerProvider>,
 ) {
@@ -159,10 +124,7 @@ export const grantableProviders = Effect.fn("DeviceExecution.grantableProviders"
       (provider.status === "ready" || provider.status === "warning") &&
       provider.auth.status !== "unauthenticated",
   );
-  const allowed = yield* Effect.filter(ready, (provider) =>
-    supportsDeviceProvider(provider.instanceId, settings.providerInstances[provider.instanceId]),
-  ).pipe(Effect.orElseSucceed(() => []));
-  return allowed.flatMap((provider) => {
+  return ready.flatMap((provider) => {
     const hidden = settings.providerModelPreferences?.[provider.instanceId]?.hiddenModels ?? [];
     const order = new Map(
       (settings.providerModelPreferences?.[provider.instanceId]?.modelOrder ?? []).map(
@@ -183,7 +145,13 @@ export const mayExecute = Effect.fn("DeviceExecution.mayExecute")(function* (
   const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
   const instanceId = input.modelSelection.instanceId;
   const instance = settings.providerInstances[instanceId];
-  if (!(yield* supportsDeviceProvider(instanceId, instance))) return false;
+  if (!instance || instance.enabled === false) return false;
+  if (
+    settings.providerModelPreferences?.[instanceId]?.hiddenModels?.includes(
+      input.modelSelection.model,
+    )
+  )
+    return false;
   if (instance?.driver === "codex") {
     const sql = yield* SqlClient.SqlClient;
     const path = yield* Path.Path;

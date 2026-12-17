@@ -306,6 +306,8 @@ import {
   mayReadThread,
   mayReadWorkspaceRoot,
   visibleProviders,
+  ownedProviderIds,
+  withDeviceCodexHome,
   workspaceIds,
   resourceDeviceSubject,
   recordProviderEdit,
@@ -2605,10 +2607,28 @@ export const layerWsRpc = (
         : null;
 
       const loadDeviceServerConfig = Effect.fn("ws.loadDeviceServerConfig")(function* () {
-        const providers = yield* visibleProviders(
-          currentSessionId,
-          yield* providerRegistry.getProviders,
-        ).pipe(Effect.orDie);
+        const catalog = yield* providerRegistry.getProviders;
+        const owned = yield* ownedProviderIds(currentSessionId).pipe(Effect.orDie);
+        const providers = yield* visibleProviders(currentSessionId, catalog).pipe(Effect.orDie);
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        const instances = Object.fromEntries(
+          providers.map((provider) => [
+            provider.instanceId,
+            { driver: provider.driver, enabled: provider.enabled, config: {} },
+          ]),
+        );
+        const deviceSettings = ServerSettings.redactServerSettingsForClient(
+          {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: {
+              ...instances,
+              ...Object.fromEntries(
+                Object.entries(settings.providerInstances).filter(([id]) => owned.has(id)),
+              ),
+            },
+          },
+          settingsClient,
+        );
         return {
           environment: yield* serverEnvironment.getDescriptor,
           auth: yield* serverAuth.getDescriptor(),
@@ -2626,15 +2646,7 @@ export const layerWsRpc = (
             otlpTracesEnabled: false,
             otlpLogsEnabled: false,
           },
-          settings: {
-            ...DEFAULT_SERVER_SETTINGS,
-            providerInstances: Object.fromEntries(
-              providers.map((provider) => [
-                provider.instanceId,
-                { driver: provider.driver, enabled: provider.enabled, config: {} },
-              ]),
-            ),
-          },
+          settings: deviceSettings,
         };
       });
 
@@ -3692,6 +3704,13 @@ export const layerWsRpc = (
         [WS_METHODS.serverRefreshProviders]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
+            if (restricted) {
+              const owned = yield* ownedProviderIds(currentSessionId).pipe(Effect.orDie);
+              if (input.instanceId && owned.has(input.instanceId)) {
+                yield* providerRegistry.refreshInstance(input.instanceId);
+              }
+              return { providers: (yield* loadDeviceServerConfig()).providers };
+            }
             if (input.modelCatalogOnly === true) {
               yield* providerRegistry.refreshModelCatalog;
               return { providers: [] };
@@ -4054,9 +4073,21 @@ export const layerWsRpc = (
             const previous = trackCreators
               ? (yield* serverSettings.getSettings).providerInstances
               : undefined;
-            const settings = yield* providerInstanceMutation === undefined
+            const mutation =
+              restricted && providerInstanceMutation
+                ? withDeviceCodexHome(
+                    providerInstanceMutation,
+                    previous?.[providerInstanceMutation.instanceId],
+                    (yield* Path.Path).join(
+                      config.secretsDir,
+                      "device-codex",
+                      yield* random.uuidV4(),
+                    ),
+                  )
+                : providerInstanceMutation;
+            const settings = yield* mutation === undefined
               ? serverSettings.updateSettings(nextPatch)
-              : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
+              : serverSettings.updateProviderInstance(mutation, nextPatch);
             if (previous) {
               const ids = providerInstanceMutation
                 ? [providerInstanceMutation.instanceId]
@@ -4081,6 +4112,7 @@ export const layerWsRpc = (
                 )
                 .pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
             }
+            if (restricted) return (yield* loadDeviceServerConfig()).settings;
             const redacted = ServerSettings.redactServerSettingsForClient(settings, settingsClient);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
@@ -5320,6 +5352,10 @@ export const layer = Layer.unwrap(
                           .pipe(Effect.ignore);
                   },
                   session.subject === resourceDeviceSubject,
+                  ownedProviderIds(session.sessionId).pipe(
+                    Effect.provideService(SqlClient.SqlClient, sql),
+                    Effect.orDie,
+                  ),
                 ),
                 rpcInstrumentationLayer,
               ),

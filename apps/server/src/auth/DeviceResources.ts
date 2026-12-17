@@ -6,6 +6,7 @@ import {
   type EnvironmentSessionPrincipalShape,
   type ServerProvider,
   type ProviderInstanceConfig,
+  type ProviderInstanceMutation,
 } from "@t3tools/contracts";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
@@ -52,6 +53,32 @@ function customSlugs(instance: ProviderInstanceConfig | undefined) {
   );
 }
 
+// Never let a new paired account fall back to the service user's Codex login.
+export function withDeviceCodexHome(
+  mutation: ProviderInstanceMutation,
+  previous: ProviderInstanceConfig | undefined,
+  newHome: string,
+): ProviderInstanceMutation {
+  if (mutation.operation === "remove" || mutation.instance.driver !== "codex") return mutation;
+  const next = mutation.instance.config;
+  const prior = previous?.driver === "codex" ? previous.config : undefined;
+  const homePath =
+    prior &&
+    typeof prior === "object" &&
+    "homePath" in prior &&
+    typeof prior.homePath === "string" &&
+    prior.homePath
+      ? prior.homePath
+      : newHome;
+  return {
+    ...mutation,
+    instance: {
+      ...mutation.instance,
+      config: { ...(next && typeof next === "object" ? next : {}), homePath, shadowHomePath: "" },
+    },
+  };
+}
+
 // Called by the authenticated settings writer. Reading the model catalog cannot claim ownership.
 export const recordProviderEdit = Effect.fn("DeviceResources.recordProviderEdit")(function* (
   creator: string,
@@ -66,7 +93,7 @@ export const recordProviderEdit = Effect.fn("DeviceResources.recordProviderEdit"
     if (!next) return;
   }
   if (!previous || previous.driver !== next.driver) {
-    yield* sql`INSERT INTO auth_model_creators VALUES (${instanceId}, '', ${creator}) ON CONFLICT DO NOTHING`;
+    yield* sql`INSERT INTO auth_model_creators VALUES (${instanceId}, '', ${creator}) ON CONFLICT(instance_id, model_id) DO UPDATE SET creator_id = excluded.creator_id`;
   }
   const before = customSlugs(previous?.driver === next.driver ? previous : undefined);
   const after = customSlugs(next);
@@ -116,7 +143,7 @@ export const codexTestEnabled = Effect.fn("DeviceResources.codexTestEnabled")(fu
 });
 
 // Use the same creator resolution for the editor and every mutation, including revocation.
-const creatorProjection = (sql: SqlClient.SqlClient) => sql`
+export const creatorProjection = (sql: SqlClient.SqlClient) => sql`
   SELECT r.*, COALESCE(r.owner_session_id, specific.creator_id, provider.creator_id) AS creator
   FROM auth_resources r
   LEFT JOIN auth_model_creators specific ON r.kind='model' AND specific.instance_id=r.provider_instance_id AND specific.model_id=r.resource_id
@@ -143,7 +170,7 @@ export const read = Effect.fn("DeviceResources.read")(function* (
     SELECT r.id AS key, r.kind, r.provider_instance_id AS instanceId,
       COALESCE(p.title, r.resource_id) AS name, r.creator AS owner,
       r.public_model AS publicModel,
-      CASE WHEN (r.kind = 'workspace' AND ${Number(admin)}) OR r.creator = ${principal.sessionId} THEN (
+      CASE WHEN ${Number(admin)} OR r.creator = ${principal.sessionId} THEN (
         SELECT json_group_array(g.session_id) FROM auth_resource_grants g
         JOIN auth_sessions s ON s.session_id = g.session_id
         WHERE g.resource_key = r.id AND s.revoked_at IS NULL AND s.expires_at > ${now}
@@ -151,13 +178,12 @@ export const read = Effect.fn("DeviceResources.read")(function* (
     FROM (${creatorProjection(sql)}) r LEFT JOIN projection_projects p
       ON r.kind = 'workspace' AND p.project_id = r.resource_id
     WHERE (r.kind = 'model' OR (p.project_id IS NOT NULL AND p.deleted_at IS NULL))
-      AND ((r.kind = 'workspace' AND ${Number(admin)}) OR r.creator = ${principal.sessionId} OR r.public_model = 1
+      AND (${Number(admin)} OR r.creator = ${principal.sessionId} OR r.public_model = 1
         OR EXISTS (SELECT 1 FROM auth_resource_grants g WHERE g.resource_key = r.id
           AND g.session_id = ${principal.sessionId}))
     ORDER BY r.kind, r.provider_instance_id, name, r.id
   `;
-  const canManage = (row: (typeof rows)[number]) =>
-    (admin && row.kind === "workspace") || row.owner === principal.sessionId;
+  const canManage = (row: (typeof rows)[number]) => admin || row.owner === principal.sessionId;
   const legacyPairs = yield* resourceMode.pipe(Effect.orElseSucceed(() => false));
   const devices =
     admin || rows.some(canManage)
@@ -257,7 +283,7 @@ export const change = Effect.fn("DeviceResources.change")(function* (
           }>`
         SELECT kind, provider_instance_id AS instanceId, resource_id AS modelId, creator FROM (${creatorProjection(sql)})
         WHERE id = ${input.key}
-          AND (creator = ${principal.sessionId} OR (kind = 'workspace' AND ${Number(admin)}))
+          AND (creator = ${principal.sessionId} OR ${Number(admin)})
       `;
           if (!resource) return false;
           if (
@@ -306,7 +332,7 @@ const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(fun
   const now = DateTime.formatIso(yield* DateTime.now);
   return yield* sql<{ instanceId: string; id: string }>`
     SELECT r.provider_instance_id AS instanceId, r.resource_id AS id
-    FROM auth_resources r JOIN auth_sessions s ON s.session_id = ${sessionId}
+    FROM (${creatorProjection(sql)}) r JOIN auth_sessions s ON s.session_id = ${sessionId}
     WHERE s.revoked_at IS NULL AND s.expires_at > ${now} AND r.kind = ${kind}
       AND (r.kind = 'model' OR EXISTS (
         SELECT 1 FROM projection_projects p WHERE p.project_id = r.resource_id AND p.deleted_at IS NULL
@@ -316,7 +342,7 @@ const accessibleResources = Effect.fn("DeviceResources.accessibleResources")(fun
         SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id = ${filter?.threadId ?? null}
           AND t.project_id = r.resource_id AND t.deleted_at IS NULL
       ))
-      AND (r.owner_session_id = s.session_id OR (r.kind = 'model' AND r.public_model = 1)
+      AND (r.creator = s.session_id OR (r.kind = 'model' AND r.public_model = 1)
         OR EXISTS (SELECT 1 FROM auth_resource_grants g
           WHERE g.resource_key = r.id AND g.session_id = s.session_id))
   `;
@@ -354,10 +380,22 @@ export const attachmentThread = Effect.fn("DeviceResources.attachmentThread")(fu
   return yield* Effect.findFirst(candidates, ({ threadId }) => mayReadThread(sessionId, threadId));
 });
 
+export const ownedProviderIds = Effect.fn("DeviceResources.ownedProviderIds")(function* (
+  sessionId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ id: string }>`
+    SELECT instance_id AS id FROM auth_model_creators
+    WHERE model_id = '' AND creator_id = ${sessionId}
+  `;
+  return new Set(rows.map((row) => row.id));
+});
+
 export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(function* (
   sessionId: string,
   providers: ReadonlyArray<ServerProvider>,
 ) {
+  const owned = yield* ownedProviderIds(sessionId);
   const rows = yield* accessibleResources(sessionId, "model");
   const keys = new Map<string, Set<string>>();
   for (const { instanceId, id } of rows) {
@@ -365,7 +403,15 @@ export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(fu
     allowed.add(id);
     keys.set(instanceId, allowed);
   }
-  return providers.flatMap((provider) => {
+  const missing = providers.filter(
+    (provider) =>
+      owned.has(provider.instanceId) &&
+      provider.models.some((model) => !keys.get(provider.instanceId)?.has(model.slug)),
+  );
+  if (missing.length > 0) yield* registerCatalog(missing);
+  return providers.flatMap((provider): ServerProvider[] => {
+    // Native sign-in needs the owner's provider even before it publishes any models.
+    if (owned.has(provider.instanceId)) return [provider];
     const models = provider.models
       .filter((model) => keys.get(provider.instanceId)?.has(model.slug))
       .map(({ slug, name, isCustom, capabilities }) => ({ slug, name, isCustom, capabilities }));

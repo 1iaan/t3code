@@ -8,6 +8,7 @@ import {
   AuthAccessReadScope,
   ServerSettingsPatch,
   ProviderInstanceMutation,
+  ProviderSetupInput,
   requiredScopesForServerSettingsPatch,
   requiredScopesForProjectMutation,
   ProjectMutation,
@@ -383,6 +384,7 @@ const requiredScopesForRpcCall = (
  */
 const resourceMethods = new Set<string>([
   WS_METHODS.serverProbe,
+  WS_METHODS.serverRefreshProviders,
   WS_METHODS.projectsCreateNew,
   WS_METHODS.projectsReadFile,
   WS_METHODS.terminalAttach,
@@ -404,28 +406,65 @@ const resourceMethods = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.searchThreads,
 ]);
 
+const providerAccountMethods = new Set<string>([
+  WS_METHODS.providerAuthStart,
+  WS_METHODS.providerAuthRespond,
+  WS_METHODS.providerAuthComplete,
+  WS_METHODS.providerAuthCancel,
+  WS_METHODS.providerAuthRemoveMethod,
+  WS_METHODS.providerAuthLogout,
+  WS_METHODS.providerAuthSubscribe,
+]);
+
+const decodeProviderTarget = Schema.decodeUnknownSync(Schema.toType(ProviderSetupInput));
+
+export function deviceProviderRequest(
+  method: string,
+  payload: unknown,
+  owned: ReadonlySet<string>,
+) {
+  if (providerAccountMethods.has(method))
+    return owned.has(decodeProviderTarget(payload).instanceId);
+  if (method !== WS_METHODS.serverUpdateSettings) return false;
+  const { patch, providerInstanceMutation: mutation } = decodeSettingsUpdate(payload);
+  if (!mutation || Object.values(patch).some((value) => value !== undefined)) return false;
+  // Native create rejects duplicate IDs while holding the settings write lock.
+  return mutation.operation === "create" || owned.has(mutation.instanceId);
+}
+
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
   resourceDevice = false,
+  ownedProviders?: Effect.Effect<ReadonlySet<string>>,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    const run =
+      onAuthorized === undefined
+        ? effect
+        : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
     if (resourceDevice && !resourceMethods.has(rpc._tag)) {
       const { requiredScope } = authScopeRequiredResponse(requiredScopeForRpcMethod(rpc._tag));
-      return Effect.fail(
+      const denied = Effect.fail(
         new EnvironmentAuthorizationError({
           message:
             "This operation is unavailable to this paired device under the device resource policy.",
           requiredScope,
         }),
       );
+      if (
+        !ownedProviders ||
+        (!providerAccountMethods.has(rpc._tag) && rpc._tag !== WS_METHODS.serverUpdateSettings)
+      )
+        return denied;
+      return Effect.flatMap(ownedProviders, (owned) =>
+        deviceProviderRequest(rpc._tag, payload, owned) ? run : denied,
+      );
     }
-    return onAuthorized === undefined
-      ? effect
-      : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
+    return run;
   });
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */

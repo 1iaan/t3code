@@ -545,8 +545,7 @@ export const layer = HttpApiBuilder.group(
             const providers = Option.isSome(registry) ? yield* registry.value.getProviders : [];
             const grantable =
               providers.length > 0 ? yield* DeviceExecution.grantableProviders(providers) : [];
-            if (Resources.isAdministrator(principal) && grantable.length > 0)
-              yield* Resources.registerCatalog(grantable);
+            if (providers.length > 0) yield* Resources.registerCatalog(providers);
             return yield* Resources.read(principal, providers, grantable);
           },
           Effect.provideService(SqlClient.SqlClient, sql),
