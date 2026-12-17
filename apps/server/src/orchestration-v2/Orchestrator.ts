@@ -13728,6 +13728,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    const control = yield* DeviceExecution.RunControl;
+    if (control !== null) {
+      if (DeviceExecution.deviceForMessage(queuedRun.userMessageId) !== control.device)
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Only the device that queued this message can edit it.",
+        });
+      if (
+        projection.thread.worktreePath !== null ||
+        !(yield* control.mayExecute({ projectId: projection.thread.projectId, modelSelection }))
+      )
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The queued model is unavailable to this device in this workspace.",
+        });
+    }
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },
@@ -13864,16 +13882,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const resumeSource =
       command.type === "message.dispatch" ? command.manualContinuationOfRunId : undefined;
     const targetRunId =
-      command.type === "queued-run.start" ||
-      command.type === "run.interrupt" ||
-      command.type === "prepared-run.retry"
+      command.type === "queued-run.start" || command.type === "prepared-run.retry"
         ? command.runId
         : resumeSource;
     // Both queue controls release the hold on the entire queue.
-    const affectsQueue =
-      command.type === "queue.resume" ||
-      command.type === "queued-run.start" ||
-      (command.type === "run.interrupt" && command.holdQueue === true);
+    const affectsQueue = command.type === "queue.resume" || command.type === "queued-run.start";
     if (!affectsQueue && targetRunId === undefined) return;
 
     const denied = () =>
@@ -17921,10 +17934,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               threadId: command.threadId,
               cause: repaired.cause,
             });
-          yield* Ref.update(effects, (existing) => [
-            ...existing,
-            delegatedTasksStopEffect(command),
-          ]);
+          if ((yield* DeviceExecution.RunControl) === null) {
+            yield* Ref.update(effects, (existing) => [
+              ...existing,
+              delegatedTasksStopEffect(command),
+            ]);
+          }
         }
         break;
       case "thread.stop":
@@ -18246,6 +18261,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
+    }
+    const control = yield* DeviceExecution.RunControl;
+    if (control !== null) {
+      // Recheck every device command under lock, including descendants of a deletion.
+      for (const id of [commandThreadId(command), ...cascadeIds]) {
+        if (!(yield* control.mayManageThread(id))) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Workspace access denied.",
+          });
+        }
+      }
+      if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
+        const { thread } = yield* loadProjectionForCommand(command, []);
+        if (
+          thread.worktreePath !== null ||
+          !(yield* control.mayExecute({
+            projectId: thread.projectId,
+            modelSelection: command.modelSelection,
+          }))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "The selected model is unavailable to this device in this workspace.",
+          });
+        }
+      }
     }
     yield* authorizeDeviceRunControl(command);
 

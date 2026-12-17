@@ -307,7 +307,7 @@ import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/
 import { useEnvironmentQuery, useEnvironmentQueryRefresh } from "../state/query";
 import { filesystemEnvironment } from "../state/filesystem";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
-import { useEnvironmentScope } from "~/state/session";
+import { useEnvironmentScope, useEnvironmentSessionState } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { holdBrowserTraceUploads } from "../state/browserTraceUpload";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -851,10 +851,12 @@ export default function ChatView(props: ChatViewProps) {
     emptyOptimisticUserMessages(threadId),
   );
   // Acknowledged messages leave the timeline in the same render the server's copy enters it.
+  const session = useEnvironmentSessionState(environmentId).data;
   const optimisticState = reconcileOptimisticUserMessages(
     heldOptimisticUserMessages,
     threadId,
     serverAcknowledgedUserMessageIds,
+    session?.resourceRole === "device" ? session.sessionId : undefined,
   );
   if (optimisticState !== heldOptimisticUserMessages) {
     // Idempotent, and a discarded render only delays revocation to the thread's end.

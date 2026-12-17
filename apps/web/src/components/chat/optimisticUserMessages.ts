@@ -1,4 +1,4 @@
-import type { MessageId, ThreadId } from "@t3tools/contracts";
+import { messageIdForDevice, type MessageId, type ThreadId } from "@t3tools/contracts";
 import { parseUrl } from "@t3tools/shared/url";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -31,13 +31,21 @@ export function reconcileOptimisticUserMessages(
   state: OptimisticUserMessages,
   threadId: ThreadId,
   acknowledgedIds: ReadonlySet<MessageId>,
+  deviceId?: string,
 ): OptimisticUserMessages {
   if (state.threadId !== threadId) return emptyOptimisticUserMessages(threadId);
-  if (!state.messages.some((message) => acknowledgedIds.has(message.id))) return state;
+  const acknowledgedId = (id: MessageId) => {
+    if (acknowledgedIds.has(id)) return id;
+    if (!deviceId) return undefined;
+    const scoped = messageIdForDevice(deviceId, id);
+    return acknowledgedIds.has(scoped) ? scoped : undefined;
+  };
+  if (!state.messages.some((message) => acknowledgedId(message.id) !== undefined)) return state;
   const messages: ChatMessage[] = [];
   const handoff: Record<string, ReadonlyArray<string | null>> = { ...state.handoff };
   for (const message of state.messages) {
-    if (!acknowledgedIds.has(message.id)) {
+    const serverId = acknowledgedId(message.id);
+    if (serverId === undefined) {
       messages.push(message);
       continue;
     }
@@ -46,7 +54,7 @@ export function reconcileOptimisticUserMessages(
         ? [attachment.previewUrl?.startsWith("blob:") ? attachment.previewUrl : null]
         : [],
     );
-    if (previewUrls.some((url) => url !== null)) handoff[message.id] = previewUrls;
+    if (previewUrls.some((url) => url !== null)) handoff[serverId] = previewUrls;
   }
   return { ...state, messages, handoff };
 }

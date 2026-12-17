@@ -3,12 +3,17 @@ import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 
 import {
   AuthSessionId,
+  MessageId,
   ForwardCompatibleArray,
   ClientSurface,
   ClientWebDeployment,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
+
+export const deviceMessagePrefix = "device-resource:";
+export const messageIdForDevice = (device: string, messageId: string) =>
+  MessageId.make(`${deviceMessagePrefix}${device}:${messageId}`);
 
 export const ServerAuthPolicy = Schema.Literals([
   "desktop-managed-local",

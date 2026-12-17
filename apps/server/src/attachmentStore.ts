@@ -27,6 +27,7 @@ const ATTACHMENT_ID_PATTERN = new RegExp(
 );
 
 export const PENDING_ATTACHMENT_THREAD_SEGMENT = "pending";
+const DEVICE_PENDING_SEGMENT = /^pending-d[0-9a-f]{64}$/;
 const PENDING_ATTACHMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PARTIAL_UPLOAD_MAX_AGE_MS = 60 * 60 * 1000;
 
@@ -42,7 +43,9 @@ export function toSafeThreadAttachmentSegment(threadId: string): string | null {
   if (segment.length === 0) {
     return null;
   }
-  return segment === PENDING_ATTACHMENT_THREAD_SEGMENT ? "_pending" : segment;
+  return segment === PENDING_ATTACHMENT_THREAD_SEGMENT || DEVICE_PENDING_SEGMENT.test(segment)
+    ? `_${segment}`
+    : segment;
 }
 
 export function attachmentFileExtension(fileName: string): string {
@@ -125,7 +128,10 @@ export function parseThreadSegmentFromAttachmentId(attachmentId: string): string
   if (!match) {
     return null;
   }
-  return match[1]?.toLowerCase() ?? null;
+  const segment = match[1]?.toLowerCase();
+  return segment && DEVICE_PENDING_SEGMENT.test(segment)
+    ? PENDING_ATTACHMENT_THREAD_SEGMENT
+    : (segment ?? null);
 }
 
 /** Only this thread's ids qualify, preserving source pages when deleting a fork. */

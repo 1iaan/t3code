@@ -1,6 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
-  MessageId,
+  type MessageId,
+  deviceMessagePrefix as messagePrefix,
   RunId,
   ThreadId,
   type ModelSelection,
@@ -35,10 +36,7 @@ export const mayStartCodexTest = Effect.fn("DeviceExecution.mayStartCodexTest")(
   return driver !== "codex" || (yield* codexTestEnabled());
 });
 
-const messagePrefix = "device-resource:";
-
-export const messageIdForDevice = (device: string, messageId: string) =>
-  MessageId.make(`${messagePrefix}${device}:${messageId}`);
+export { messageIdForDevice } from "@t3tools/contracts";
 
 export function deviceForMessage(messageId: MessageId | undefined): string | undefined {
   if (typeof messageId !== "string" || !messageId.startsWith(messagePrefix)) return undefined;
@@ -47,6 +45,7 @@ export function deviceForMessage(messageId: MessageId | undefined): string | und
 
 export interface DeviceRunControl {
   readonly device: string;
+  readonly mayManageThread: (threadId: ThreadId) => Effect.Effect<boolean>;
   readonly mayExecute: (target: Omit<ExecutionTarget, "device">) => Effect.Effect<boolean>;
 }
 

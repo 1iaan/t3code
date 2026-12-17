@@ -1421,6 +1421,13 @@ it.effect("Force stop refuses once a newer run has started, before killing anyth
     );
     const error = yield* Effect.gen(function* () {
       const service = yield* ThreadManagementService.ThreadManagementService;
+      const denied = yield* Effect.flip(
+        service.forceStopThread({ threadId, runId: RunId.make("run:newer") }, () =>
+          Effect.succeed(false),
+        ),
+      );
+      expect(denied.reason).toBeUndefined();
+      expect(killed).toBe(false);
       return yield* Effect.flip(
         service.forceStopThread({ threadId, runId: RunId.make("run:stopped") }),
       );

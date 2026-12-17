@@ -1,5 +1,6 @@
 import {
   AgentToolsListError,
+  type ModelSelection,
   GitCommandError,
   OrchestrationDispatchCommandError,
 } from "@t3tools/contracts";
@@ -263,7 +264,12 @@ import {
   createDeterministicAttachmentId,
 } from "./attachmentStore.ts";
 import { parseBase64DataUrl } from "./imageMime.ts";
-import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
+import {
+  deletePendingAttachment,
+  issueAttachmentUploadUrl,
+  maySendDeviceAttachments,
+  ownsPendingUpload,
+} from "./assets/AttachmentUpload.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
@@ -2541,22 +2547,92 @@ export const layerWsRpc = (
             commandType: command.type,
             message: "Workspace or model access denied.",
           });
-        if (
-          command.type === "prepared-run.retry" ||
-          command.type === "queue.resume" ||
-          command.type === "queued-run.start" ||
-          command.type === "run.interrupt"
-        ) {
-          yield* checkThreadRead(command.threadId).pipe(Effect.mapError(denied));
-          return {
-            ...command,
-            commandId: CommandId.make(`device-resource:${currentSessionId}:${command.commandId}`),
-          };
+        const commandId = CommandId.make(
+          `device-resource:${currentSessionId}:${command.commandId}`,
+        );
+        const selection = ({ instanceId, model }: ModelSelection) => ({ instanceId, model });
+        // Workspace membership covers routine thread operations. Model authority and
+        // queued-message ownership are checked against the locked projection.
+        switch (command.type) {
+          case "thread.archive":
+          case "thread.unarchive":
+          case "thread.delete":
+          case "thread.visit":
+          case "thread.mark-unread":
+          case "thread.pin":
+          case "thread.unpin":
+          case "thread.settle":
+          case "thread.unsettle":
+          case "thread.snooze":
+          case "thread.unsnooze":
+          case "thread.metadata.update":
+          case "thread.stop":
+          case "queued-run.cancel":
+          case "prepared-run.retry":
+          case "queue.resume":
+          case "queued-run.start":
+          case "run.interrupt":
+          case "thread.model-selection.set":
+          case "provider.switch":
+          case "queued-run.edit": {
+            yield* checkThreadRead(command.threadId).pipe(Effect.mapError(denied));
+            if (command.type === "thread.metadata.update") {
+              if (
+                command.title === undefined ||
+                Object.keys(command).some(
+                  (key) => !["type", "commandId", "threadId", "title"].includes(key),
+                )
+              )
+                return yield* denied();
+            }
+            if (command.type === "thread.stop")
+              return { ...command, commandId, stopDelegatedTasks: false };
+            if (command.type === "run.interrupt") return { ...command, commandId, holdQueue: true };
+            if (command.type === "thread.model-selection.set" || command.type === "provider.switch")
+              return { ...command, commandId, modelSelection: selection(command.modelSelection) };
+            if (command.type === "queued-run.edit") {
+              const attachments = command.attachments ?? [];
+              // Existing files must come from this exact queued message.
+              const retained = yield* Effect.gen(function* () {
+                if (!attachments.length) return [];
+                const { runs } = yield* threadManagement.getThreadRecords(
+                  command.threadId,
+                  ["runs"],
+                  { runIds: [command.runId] },
+                );
+                const run = runs.find((r) => r.id === command.runId && r.status === "queued");
+                if (
+                  !run ||
+                  DeviceExecution.deviceForMessage(run.userMessageId) !== currentSessionId
+                )
+                  return [];
+                const messages = yield* threadManagement.getMessagesById(command.threadId, [
+                  run.userMessageId,
+                ]);
+                return messages.get(run.userMessageId)?.attachments ?? [];
+              }).pipe(Effect.mapError(denied));
+              if (
+                !(yield* maySendDeviceAttachments(
+                  currentSessionId,
+                  { attachments, context: command.context },
+                  retained,
+                ))
+              )
+                return yield* denied();
+              return {
+                ...command,
+                commandId,
+                ...(command.modelSelection
+                  ? { modelSelection: selection(command.modelSelection) }
+                  : {}),
+              };
+            }
+            return { ...command, commandId };
+          }
         }
         if (
           command.type !== "message.dispatch" ||
-          command.attachments.length !== 0 ||
-          command.context !== undefined ||
+          !(yield* maySendDeviceAttachments(currentSessionId, command)) ||
           command.guestMessageId !== undefined ||
           command.sourcePlanRef !== undefined
         )
@@ -2566,7 +2642,7 @@ export const layerWsRpc = (
           .pipe(Effect.mapError(denied));
         if (!thread || thread.worktreePath !== null) return yield* denied();
         const selected = command.modelSelection ?? thread.modelSelection;
-        const modelSelection = { instanceId: selected.instanceId, model: selected.model };
+        const modelSelection = selection(selected);
         const allowed = yield* DeviceExecution.mayExecute({
           device: currentSessionId,
           projectId: thread.projectId,
@@ -2577,12 +2653,13 @@ export const layerWsRpc = (
           type: "message.dispatch",
           createdBy: "user",
           creationSource: "web",
-          commandId: CommandId.make(`device-resource:${currentSessionId}:${command.commandId}`),
+          commandId,
           threadId: command.threadId,
           messageId: DeviceExecution.messageIdForDevice(currentSessionId, command.messageId),
           text: command.text,
           modelSelection,
-          attachments: [],
+          attachments: command.attachments,
+          ...(command.context === undefined ? {} : { context: command.context }),
           ...(command.manualContinuationOfRunId === undefined
             ? { dispatchMode: { type: "queue_after_active" } }
             : {
@@ -2596,6 +2673,11 @@ export const layerWsRpc = (
       const deviceRunControl: DeviceExecution.DeviceRunControl | null = restricted
         ? {
             device: currentSessionId,
+            mayManageThread: (id) =>
+              mayReadThread(currentSessionId, id).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+                Effect.orElseSucceed(() => false),
+              ),
             mayExecute: (target) =>
               DeviceExecution.mayExecute({ ...target, device: currentSessionId }).pipe(
                 Effect.provide(intakeContext),
@@ -2805,6 +2887,17 @@ export const layerWsRpc = (
         "ws.orchestrationV2.getArchivedShellSnapshot",
       )(
         function* (input: OrchestrationV2GetArchivedShellSnapshotInput) {
+          if (restricted) {
+            const snapshot = yield* DeviceShell.snapshot(currentSessionId, "archive");
+            return {
+              schemaVersion: snapshot.schemaVersion,
+              snapshotSequence: snapshot.snapshotSequence,
+              projects: snapshot.projects,
+              threads: snapshot.archivedThreads,
+              ...(input.compactShell === true ? { compactShell: true as const } : {}),
+              ...(input.compactIds === true ? { idTable: true as const } : {}),
+            } as const;
+          }
           const { threads, projects, snapshotSequence } = yield* loadShellSnapshotParts({
             sql,
             readThreads: threadManagement.readShellSnapshot({ location: "archive" }),
@@ -2977,7 +3070,7 @@ export const layerWsRpc = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
         [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
-          threadManagement.forceStopThread(input),
+          threadManagement.forceStopThread(input, deviceRunControl?.mayManageThread),
         [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: (input) =>
           readWorkflowScript({ scriptPath: input.scriptPath }),
         [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: (input) =>
@@ -3262,7 +3355,10 @@ export const layerWsRpc = (
                           request.initialMessage.messageId ?? request.commandId,
                         ),
                         text: request.initialMessage.text,
-                        attachments: [],
+                        attachments: request.initialMessage.attachments,
+                        ...(request.initialMessage.context === undefined
+                          ? {}
+                          : { context: request.initialMessage.context }),
                       },
                     }),
               }
@@ -3274,8 +3370,7 @@ export const layerWsRpc = (
                   request.workspaceStrategy.branch === undefined &&
                   request.reuseExistingThread !== true &&
                   request.initialMessage !== undefined &&
-                  request.initialMessage.attachments.length === 0 &&
-                  request.initialMessage.context === undefined &&
+                  (yield* maySendDeviceAttachments(currentSessionId, request.initialMessage)) &&
                   (yield* DeviceExecution.mayExecute({
                     device: currentSessionId,
                     projectId: request.projectId,
@@ -4486,8 +4581,16 @@ export const layerWsRpc = (
               layoutCommandApprovalWrites.set({ projectId: input.projectId, ...approval }),
             { discard: true },
           ).pipe(Effect.andThen(taskFolders.layoutCommands(input.projectId))),
-        [WS_METHODS.attachmentsCreateUploadUrl]: (input) => issueAttachmentUploadUrl(input),
-        [WS_METHODS.attachmentsDelete]: (input) => deletePendingAttachment(input.attachmentId),
+        [WS_METHODS.attachmentsCreateUploadUrl]: (input) =>
+          issueAttachmentUploadUrl(input, restricted ? currentSessionId : undefined),
+        [WS_METHODS.attachmentsDelete]: (input) =>
+          restricted
+            ? ownsPendingUpload(currentSessionId, input.attachmentId).pipe(
+                Effect.flatMap((owned) =>
+                  owned ? deletePendingAttachment(input.attachmentId) : Effect.void,
+                ),
+              )
+            : deletePendingAttachment(input.attachmentId),
         [WS_METHODS.agentSessionsScan]: () => agentSessionScanner.scan,
         [WS_METHODS.agentSessionsImport]: (input) =>
           agentSessionImporter.importRecentAgentThreads(input),
@@ -4499,10 +4602,12 @@ export const layerWsRpc = (
                 new AssetWorkspaceContextNotFoundError({ resource: input.resource });
               if (input.resource._tag !== "attachment") return yield* denied();
               const attachmentId = input.resource.attachmentId;
-              const thread = yield* attachmentThread(currentSessionId, attachmentId).pipe(
-                Effect.mapError(denied),
-              );
-              if (Option.isNone(thread)) return yield* denied();
+              if (!(yield* ownsPendingUpload(currentSessionId, attachmentId))) {
+                const thread = yield* attachmentThread(currentSessionId, attachmentId).pipe(
+                  Effect.mapError(denied),
+                );
+                if (Option.isNone(thread)) return yield* denied();
+              }
               return yield* issueAssetUrl({
                 deviceSessionId: currentSessionId,
                 resource: { _tag: "attachment", attachmentId, disposition: "attachment" },

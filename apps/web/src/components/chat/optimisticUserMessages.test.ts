@@ -39,6 +39,19 @@ function message(id: string, ...previewUrls: string[]): ChatMessage {
 const ids = (...values: string[]) => new Set(values.map((value) => MessageId.make(value)));
 
 describe("optimistic user messages", () => {
+  it("matches only this device's echo and preserves a second send with identical text", () => {
+    const state = applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
+      message("m1", "blob:one"),
+      { ...message("m2"), text: "m1" },
+    ]);
+    const echoes = ids("device-resource:other:m2", "device-resource:mine:m1");
+    expect(reconcileOptimisticUserMessages(state, threadA, echoes)).toBe(state);
+    const next = reconcileOptimisticUserMessages(state, threadA, echoes, "mine");
+    expect(next.messages.map((item) => item.id)).toEqual(["m2"]);
+    expect(next.handoff).toEqual({ "device-resource:mine:m1": ["blob:one"] });
+    expect(reconcileOptimisticUserMessages(next, threadA, ids("m2"), "mine").messages).toEqual([]);
+  });
+
   it("an acknowledged message stays gone after the server drops its row", () => {
     let state = applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
       message("m1"),

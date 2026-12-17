@@ -28,6 +28,7 @@ import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
   deletePendingAttachment,
   issueAttachmentUploadUrl,
+  ownsPendingUpload,
   storeAttachmentUpload,
   validateAttachmentUploadToken,
 } from "./AttachmentUpload.ts";
@@ -54,6 +55,18 @@ const uploadInput = {
 } as const;
 
 describe("AttachmentUpload", () => {
+  it.effect("keeps pending files private to their uploading device until claimed", () =>
+    Effect.gen(function* () {
+      const upload = yield* issueAttachmentUploadUrl(uploadInput, "phone");
+      const id = ChatAttachmentId.make(upload.attachmentId);
+      expect(yield* ownsPendingUpload("phone", id)).toBe(true);
+      expect(yield* ownsPendingUpload("tablet", id)).toBe(false);
+      expect(yield* ownsPendingUpload("phone", id + "-txt")).toBe(false);
+      const admin = yield* issueAttachmentUploadUrl(uploadInput);
+      expect(yield* ownsPendingUpload("phone", admin.attachmentId)).toBe(false);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.each([false, true])(
     "persists and replays immutable uploads (hard links unsupported: %s)",
     (unsupported) =>

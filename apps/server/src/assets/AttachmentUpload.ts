@@ -4,6 +4,8 @@ import * as NodeFSP from "node:fs/promises";
 import {
   ATTACHMENT_UPLOAD_URL_TTL_MS,
   type AttachmentCreateUploadUrlInput,
+  type ChatAttachment,
+  type OrchestrationMessageContext,
   AttachmentUploadSigningKeyError,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
@@ -65,8 +67,69 @@ function decodeClaims(encodedPayload: string): AttachmentUploadClaims | null {
   }
 }
 
+// Bind the random pending id to its uploading session. A claim replaces it with a normal thread id.
+const deviceUploadPayload = (session: string, id: string) =>
+  JSON.stringify(["device-pending-upload", session, id]);
+
+export const ownsPendingUpload = Effect.fn("AttachmentUpload.ownsPending")(function* (
+  session: string,
+  id: string,
+) {
+  const match = /^pending-d([0-9a-f]{64})-(.+)$/.exec(id);
+  if (
+    !match?.[1] ||
+    !match[2] ||
+    parseThreadSegmentFromAttachmentId(id) !== PENDING_ATTACHMENT_THREAD_SEGMENT
+  )
+    return false;
+  const signer = yield* AssetSigner.AssetSigner;
+  return yield* signer
+    .verify(
+      deviceUploadPayload(session, `pending-${match[2]}`),
+      Buffer.from(match[1], "hex").toString("base64url"),
+    )
+    .pipe(Effect.orElseSucceed(() => false));
+});
+
+export const maySendDeviceAttachments = Effect.fn("AttachmentUpload.maySendDeviceAttachments")(
+  function* (
+    session: string,
+    message: {
+      readonly attachments: ReadonlyArray<ChatAttachment>;
+      readonly context?: OrchestrationMessageContext | undefined;
+    },
+    retained: ReadonlyArray<ChatAttachment> = [],
+  ) {
+    if (message.context?.guest !== undefined) return false;
+    for (const record of message.context?.records ?? []) {
+      if (
+        "payload" in record ||
+        (record.kind !== "image" && record.kind !== "file") ||
+        !message.attachments.some((a) => a.id === record.attachmentId && a.type === record.kind)
+      )
+        return false;
+    }
+    for (const attachment of message.attachments) {
+      if (
+        retained.some(
+          (old) =>
+            old.id === attachment.id &&
+            old.type === attachment.type &&
+            old.name === attachment.name &&
+            old.mimeType === attachment.mimeType &&
+            old.sizeBytes === attachment.sizeBytes,
+        )
+      )
+        continue;
+      if (!(yield* ownsPendingUpload(session, attachment.id))) return false;
+    }
+    return true;
+  },
+);
+
 export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(function* (
   input: AttachmentCreateUploadUrlInput,
+  deviceSession?: string,
 ) {
   const config = yield* ServerConfig.ServerConfig;
   const nowMs = yield* Clock.currentTimeMillis;
@@ -90,9 +153,19 @@ export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(f
     attachmentType === "file" && isSvgAttachment(input) && !/\.svg$/i.test(input.name)
       ? `${input.name}.svg`
       : input.name;
-  const attachmentId = createPendingAttachmentId(
+  let attachmentId = createPendingAttachmentId(
     attachmentType === "file" ? attachmentFileExtension(name) : undefined,
   );
+  if (deviceSession !== undefined) {
+    const signer = yield* AssetSigner.AssetSigner;
+    const signature = yield* signer
+      .sign(deviceUploadPayload(deviceSession, attachmentId))
+      .pipe(Effect.mapError((cause) => new AttachmentUploadSigningKeyError({ cause })));
+    attachmentId = attachmentId.replace(
+      /^pending-/,
+      `pending-d${Buffer.from(signature, "base64url").toString("hex")}-`,
+    );
+  }
   const expiresAt = nowMs + ATTACHMENT_UPLOAD_URL_TTL_MS;
   const encodedPayload = base64UrlEncode(
     encodeAttachmentUploadClaims({

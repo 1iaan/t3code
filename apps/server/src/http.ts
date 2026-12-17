@@ -63,9 +63,11 @@ import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
+  ownsPendingUpload,
   storeAttachmentUpload,
   validateAttachmentUploadToken,
 } from "./assets/AttachmentUpload.ts";
+import { AssetSigner } from "./assets/AssetSigner.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -723,6 +725,7 @@ export const layerAssetRoute = HttpRouter.add(
 
     const auth = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
     const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+    const signer = yield* AssetSigner;
     const asset = yield* resolveAsset(
       suffix.slice(0, separatorIndex),
       suffix.slice(separatorIndex + 1),
@@ -736,6 +739,12 @@ export const layerAssetRoute = HttpRouter.add(
             !session.scopes.includes(AuthOrchestrationReadScope)
           )
             return false;
+          if (
+            yield* ownsPendingUpload(device, attachmentId).pipe(
+              Effect.provideService(AssetSigner, signer),
+            )
+          )
+            return true;
           const thread = yield* attachmentThread(device, attachmentId).pipe(
             Effect.provideService(SqlClient.SqlClient, sql.value),
           );

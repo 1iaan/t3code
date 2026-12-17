@@ -558,6 +558,7 @@ export interface ThreadManagementServiceShape {
    */
   readonly forceStopThread: (
     input: OrchestrationV2ForceStopThreadInput,
+    mayManageThread?: (id: ThreadId) => Effect.Effect<boolean>,
   ) => Effect.Effect<OrchestrationV2ForceStopThreadResult, OrchestrationV2ForceStopThreadError>;
   readonly awaitBackgroundTasks: (input: {
     readonly threadId: ThreadId;
@@ -1611,12 +1612,15 @@ const make = Effect.gen(function* () {
   const forceStopThread: ThreadManagementServiceShape["forceStopThread"] = Effect.fn(
     "ThreadManagementService.forceStopThread",
   )(
-    function* (input) {
+    function* (input, mayManageThread) {
       // Under the thread lock no new run can be created between the check and the kill. The
       // settlement below dispatches, which takes that lock itself, so it runs after release.
       const { providerThreads, providerTurn, target, killed } = yield* threadDispatch.withLock(
         input.threadId,
         Effect.gen(function* () {
+          if (mayManageThread && !(yield* mayManageThread(input.threadId))) {
+            return yield* new OrchestrationV2ForceStopThreadError({ threadId: input.threadId });
+          }
           const records = yield* orchestrator.getThreadRecords(
             input.threadId,
             ["runs", "providerThreads"],
@@ -1790,7 +1794,9 @@ const make = Effect.gen(function* () {
       }
       return {
         outcome: killed ? "killed" : shared ? "shared" : releasing ? "releasing" : "released",
-        sharedWithThreadIds: [...sharedWith],
+        sharedWithThreadIds: mayManageThread
+          ? yield* Effect.filter([...sharedWith], mayManageThread)
+          : [...sharedWith],
       } as const;
     },
     (effect, input) =>

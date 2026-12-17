@@ -3040,7 +3040,7 @@ it.effect("deletes a thread without reading its finished runs' history", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("resumes a held queue only for its authorized device", () =>
+it.effect("checks device access on model changes and queue edits", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -3075,14 +3075,75 @@ it.effect("resumes a held queue only for its authorized device", () =>
         creationSource: "web",
       });
     }
-    const run = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
-    yield* orchestrator.dispatch({
-      type: "run.interrupt",
-      commandId: CommandId.make("device-hold-queue"),
+    const stopAs = (allowed: boolean) =>
+      orchestrator
+        .dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("device-hold-queue"),
+          threadId,
+          stopDelegatedTasks: false,
+        })
+        .pipe(
+          Effect.provideService(DeviceExecution.RunControl, {
+            device: "device-b",
+            mayManageThread: (id) => Effect.succeed(allowed && id === threadId),
+            mayExecute: () => Effect.succeed(false),
+          }),
+        );
+    assert.equal((yield* stopAs(false).pipe(Effect.result))._tag, "Failure");
+    yield* stopAs(true);
+    const stopped = (yield* projections.getThreadRecords(threadId, ["runs"])).runs;
+    assert.equal(stopped.find((run) => run.status === "queued")?.queueHeld, true);
+    const queuedRun = stopped.find((run) => run.status === "queued");
+    assert.isDefined(queuedRun);
+    const changeModel = {
+      type: "thread.model-selection.set",
       threadId,
-      runId: run.id,
-      holdQueue: true,
-    });
+      commandId: CommandId.make("device-change-model"),
+      modelSelection: { ...modelSelection, model: "gpt-6" },
+    } as const;
+    const edit = {
+      type: "queued-run.edit",
+      threadId,
+      commandId: CommandId.make("device-edit"),
+      runId: queuedRun.id,
+      text: "edited",
+      attachments: [],
+      modelSelection,
+    } as const;
+    const changeAs = (
+      command: typeof edit | typeof changeModel,
+      actor: string,
+      workspace: boolean,
+      authorized: boolean,
+    ) =>
+      orchestrator
+        .dispatch({
+          ...command,
+          commandId: CommandId.make([command.commandId, actor, workspace, authorized].join("-")),
+        })
+        .pipe(
+          Effect.provideService(DeviceExecution.RunControl, {
+            device: actor,
+            mayManageThread: (id) => Effect.succeed(workspace && id === threadId),
+            mayExecute: (target) =>
+              Effect.succeed(
+                authorized &&
+                  target.projectId === projectId &&
+                  target.modelSelection.model === command.modelSelection.model,
+              ),
+          }),
+        );
+    for (const command of [changeModel, edit]) {
+      assert.equal((yield* Effect.result(changeAs(command, device, false, true)))._tag, "Failure");
+      assert.equal((yield* Effect.result(changeAs(command, device, true, false)))._tag, "Failure");
+    }
+    assert.equal((yield* Effect.result(changeAs(edit, "device-b", true, true)))._tag, "Failure");
+    yield* changeAs(changeModel, device, true, true);
+    yield* changeAs(edit, device, true, true);
+    const updated = yield* projections.getThreadRecords(threadId, ["messages"]);
+    assert.equal(updated.thread.modelSelection.model, "gpt-6");
+    assert.equal(updated.messages.find((m) => m.id === queuedRun.userMessageId)?.text, "edited");
     const resume = {
       type: "queue.resume",
       commandId: CommandId.make("device-resume-queue"),
@@ -3092,6 +3153,7 @@ it.effect("resumes a held queue only for its authorized device", () =>
       orchestrator.dispatch(resume).pipe(
         Effect.provideService(DeviceExecution.RunControl, {
           device: actor,
+          mayManageThread: (id) => Effect.succeed(id === threadId),
           mayExecute: (target) =>
             Effect.sync(() => {
               assert.equal(target.projectId, projectId);
@@ -3174,6 +3236,7 @@ it.effect("retries workspace preparation only for the device's authorized root r
       orchestrator.dispatch(retry).pipe(
         Effect.provideService(DeviceExecution.RunControl, {
           device: actor,
+          mayManageThread: (id) => Effect.succeed(id === threadId),
           mayExecute: () => Effect.succeed(allowed),
         }),
       );

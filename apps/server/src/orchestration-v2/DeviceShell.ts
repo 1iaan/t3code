@@ -7,7 +7,10 @@ import * as Events from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as Threads from "./ThreadManagementService.ts";
 
-export const snapshot = Effect.fn("DeviceShell.snapshot")(function* (sessionId: string) {
+export const snapshot = Effect.fn("DeviceShell.snapshot")(function* (
+  sessionId: string,
+  location?: "archive",
+) {
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const threads = yield* Threads.ThreadManagementService;
@@ -16,7 +19,7 @@ export const snapshot = Effect.fn("DeviceShell.snapshot")(function* (sessionId: 
     Effect.gen(function* () {
       const allowed = Array.from(yield* workspaceIds(sessionId), (id) => ProjectId.make(id));
       const shells = yield* Effect.forEach(allowed, (projectId) =>
-        threads.getShellSnapshot({ projectId }),
+        threads.getShellSnapshot({ projectId, ...(location ? { location } : {}) }),
       );
       return {
         schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
