@@ -189,6 +189,21 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
           entries: [{ path: "outside-link/outside.txt", kind: "file" }],
           truncated: false,
         });
+
+        const bounded = yield* workspaceEntries.list({ cwd, directoryPath: "" }, "workspace");
+        expect(bounded.entries).toEqual(
+          root.entries.filter((entry) => entry.path !== "outside-link"),
+        );
+        expect(
+          yield* workspaceEntries.list({ cwd, directoryPath: "linkdir" }, "workspace"),
+        ).toEqual({
+          entries: [{ path: "linkdir/nested.txt", kind: "file" }],
+          truncated: false,
+        });
+        const denied = yield* workspaceEntries
+          .list({ cwd, directoryPath: "outside-link" }, "workspace")
+          .pipe(Effect.flip);
+        expect(denied._tag).toBe("WorkspaceEntriesReadDirectoryError");
       }),
     );
 

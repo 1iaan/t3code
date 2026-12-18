@@ -104,9 +104,11 @@ export class WorkspaceEntries extends Context.Service<
     ) => Effect.Effect<FilesystemBrowseResult, WorkspaceEntriesBrowseError>;
     readonly list: (
       input: ProjectListEntriesInput,
+      boundary?: "workspace",
     ) => Effect.Effect<ProjectListEntriesResult, WorkspaceEntriesError>;
     readonly search: (
       input: ProjectSearchEntriesInput,
+      boundary?: "workspace",
     ) => Effect.Effect<ProjectSearchEntriesResult, WorkspaceEntriesError>;
     readonly listIgnoredFiles: (
       input: ProjectListIgnoredFilesInput,
@@ -316,7 +318,7 @@ export const make = Effect.gen(function* () {
   );
 
   const search: WorkspaceEntries["Service"]["search"] = Effect.fn("WorkspaceEntries.search")(
-    function* (input) {
+    function* (input, boundary) {
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       const normalizedQuery = normalizeSearchQuery(input.query, {
         trimLeadingPattern: PATH_QUERY_PREFIX_PATTERN,
@@ -327,7 +329,8 @@ export const make = Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
         return yield* searchIndex.search(normalizedQuery, input.limit, input.kind, input.imageOnly);
       }).pipe(Effect.provide(workspaceSearchIndexes.get(indexKey)));
-      if (input.kind === "directory" || input.imageOnly) return result;
+      // The extra worktree lookup follows links outside the indexed workspace.
+      if (boundary === "workspace" || input.kind === "directory" || input.imageOnly) return result;
       const worktreeFiles = yield* findNestedWorktreeFiles(
         normalizedCwd,
         input.query,
@@ -428,7 +431,7 @@ export const make = Effect.gen(function* () {
   });
 
   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
-    function* (input) {
+    function* (input, boundary) {
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       if (input.directoryPath !== undefined) {
         const directoryPath = input.directoryPath;
@@ -464,7 +467,9 @@ export const make = Effect.gen(function* () {
             const isListable = (resolved: string) =>
               isSameOrInside(root, resolved)
                 ? !path.relative(root, resolved).split(path.sep).includes(".git")
-                : !isNetworkPath(resolved) && !resolved.split(path.sep).includes(".git");
+                : boundary !== "workspace" &&
+                  !isNetworkPath(resolved) &&
+                  !resolved.split(path.sep).includes(".git");
             const directory = await NodeFSP.realpath(target.absolutePath);
             const relative = path.relative(root, directory);
             if (!isListable(directory) || target.relativePath.split("/").includes(".git")) {

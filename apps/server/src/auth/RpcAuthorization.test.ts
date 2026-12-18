@@ -202,6 +202,47 @@ describe("RPC scope middleware", () => {
   );
 });
 
+it.effect(
+  "routes paired file browsing and search to workspace checks only with filesystem read",
+  () =>
+    Effect.gen(function* () {
+      const tested = [WS_METHODS.projectsListEntries, WS_METHODS.projectsSearchEntries] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+            !(tested as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      const empty = { entries: [], truncated: false };
+      const handlers = Layer.mergeAll(
+        group.toLayerHandler(WS_METHODS.projectsListEntries, () => Effect.succeed(empty)),
+        group.toLayerHandler(WS_METHODS.projectsSearchEntries, () => Effect.succeed(empty)),
+      );
+      const paired = (canRead: boolean) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              handlers,
+              RpcAuthorization.layer(canRead ? [AuthFilesystemReadScope] : [], undefined, true),
+            ),
+          ),
+        );
+      const reader = yield* paired(true);
+      const denied = yield* paired(false);
+      const list = { cwd: "/project", directoryPath: "" };
+      const search = { cwd: list.cwd, query: "test", limit: 10 };
+      expect(yield* reader[WS_METHODS.projectsListEntries](list)).toEqual(empty);
+      expect(yield* reader[WS_METHODS.projectsSearchEntries](search)).toEqual(empty);
+      const missing = { requiredPermission: AuthFilesystemReadScope };
+      expect(yield* denied[WS_METHODS.projectsListEntries](list).pipe(Effect.flip)).toMatchObject(
+        missing,
+      );
+      expect(
+        yield* denied[WS_METHODS.projectsSearchEntries](search).pipe(Effect.flip),
+      ).toMatchObject(missing);
+    }),
+);
+
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {
     const tested = [WS_METHODS.issuesList, WS_METHODS.issuesComment] as const;

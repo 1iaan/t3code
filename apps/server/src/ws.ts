@@ -45,6 +45,8 @@ import {
   authScopeResponse,
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
+  AuthFilesystemReadScope,
+  authScopeRequiredResponse,
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
@@ -2458,6 +2460,23 @@ export const layerWsRpc = (
           ),
         );
 
+      const readWorkspace = <A, E, R>(cwd: string, read: Effect.Effect<A, E, R>) => {
+        if (!restricted) return read;
+        const denied = () =>
+          new EnvironmentAuthorizationError({
+            message: "Workspace access denied.",
+            ...authScopeRequiredResponse(AuthFilesystemReadScope),
+          });
+        const check = mayReadWorkspaceRoot(currentSessionId, cwd).pipe(
+          Effect.mapError(denied),
+          Effect.filterOrFail((allowed) => allowed, denied),
+        );
+        return check.pipe(
+          Effect.andThen(read),
+          Effect.tap(() => check),
+        );
+      };
+
       const checkThreadRead = (threadId: ThreadId) => {
         if (!restricted) return Effect.void;
         const denied = () =>
@@ -4448,68 +4467,79 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.projectsSearchEntries]: (input) =>
-          workspaceEntries.search(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectSearchEntriesError({
-                  cwd: input.cwd,
-                  queryLength: input.query.length,
-                  limit: input.limit,
-                  ...projectEntriesFailureContext(cause),
-                  cause,
-                }),
+          readWorkspace(
+            input.cwd,
+            workspaceEntries.search(input, restricted ? "workspace" : undefined).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectSearchEntriesError({
+                    cwd: input.cwd,
+                    queryLength: input.query.length,
+                    limit: input.limit,
+                    ...projectEntriesFailureContext(cause),
+                    cause,
+                  }),
+              ),
             ),
           ),
         [WS_METHODS.projectsSearchContents]: (input) =>
-          workspaceEntries.searchContents(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectSearchContentsError({
-                  cwd: input.cwd,
-                  queryLength: input.query.length,
-                  limit: input.limit,
-                  ...projectEntriesFailureContext(cause),
-                  cause,
-                }),
+          readWorkspace(
+            input.cwd,
+            workspaceEntries.searchContents(input).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectSearchContentsError({
+                    cwd: input.cwd,
+                    queryLength: input.query.length,
+                    limit: input.limit,
+                    ...projectEntriesFailureContext(cause),
+                    cause,
+                  }),
+              ),
             ),
           ),
         [WS_METHODS.projectsListEntries]: (input) =>
-          workspaceEntries.list(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectListEntriesError({
-                  ...input,
-                  ...projectEntriesFailureContext(cause),
-                  cause,
-                }),
+          readWorkspace(
+            input.cwd,
+            workspaceEntries.list(input, restricted ? "workspace" : undefined).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectListEntriesError({
+                    ...input,
+                    ...projectEntriesFailureContext(cause),
+                    cause,
+                  }),
+              ),
             ),
           ),
         [WS_METHODS.projectsListIgnoredFiles]: (input) =>
-          workspaceEntries.listIgnoredFiles(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectListEntriesError({
-                  ...input,
-                  ...projectEntriesFailureContext(cause),
-                  cause,
-                }),
+          readWorkspace(
+            input.cwd,
+            workspaceEntries.listIgnoredFiles(input).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectListEntriesError({
+                    ...input,
+                    ...projectEntriesFailureContext(cause),
+                    cause,
+                  }),
+              ),
             ),
           ),
         [WS_METHODS.projectsReadFile]: (input) =>
           restricted
-            ? Effect.gen(function* () {
-                const denied = () =>
-                  new ProjectReadFileError({ ...input, failure: "workspace_path_outside_root" });
-                const allowed = mayReadWorkspaceRoot(currentSessionId, input.cwd).pipe(
-                  Effect.orElseSucceed(() => false),
-                );
-                if (!(yield* allowed)) return yield* denied();
-                const file = yield* workspaceFileSystem
-                  .readFile(input, "workspace")
-                  .pipe(Effect.mapError(denied));
-                if (!(yield* allowed)) return yield* denied();
-                return file;
-              })
+            ? readWorkspace(
+                input.cwd,
+                workspaceFileSystem.readFile(input, "workspace").pipe(
+                  Effect.mapError(
+                    () =>
+                      new ProjectReadFileError({
+                        ...input,
+                        failure: "workspace_path_outside_root",
+                      }),
+                  ),
+                ),
+              )
             : workspaceFileSystem.readFile(input).pipe(
                 Effect.mapError(
                   (cause) =>
