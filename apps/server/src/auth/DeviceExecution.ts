@@ -23,13 +23,13 @@ import {
   creatorProjection,
   legacyPairedSubject,
   resourceDeviceSubject,
-  resourceMode,
+  codexTestMode,
 } from "./DeviceResources.ts";
 
 export const mayStartCodexTest = Effect.fn("DeviceExecution.mayStartCodexTest")(function* (
   instanceId: ModelSelection["instanceId"] | undefined,
 ) {
-  if (!(yield* resourceMode)) return true;
+  if (!(yield* codexTestMode)) return true;
   if (instanceId === undefined) return false;
   const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings;
   const driver = settings.providerInstances[instanceId]?.driver ?? instanceId;

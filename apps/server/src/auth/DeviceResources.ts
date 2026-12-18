@@ -22,6 +22,14 @@ export const resourceMode = Config.Boolean("T3CODE_DEVICE_RESOURCE_ACL").pipe(
   Config.withDefault(false),
 );
 
+// Only the isolated Replay demo gates real Codex tests. Normal ACL servers run native turns.
+export const codexTestMode = Effect.gen(function* () {
+  return (
+    (yield* resourceMode) &&
+    (yield* Config.Boolean("T3CODE_DEVICE_RESOURCE_REPLAY").pipe(Config.withDefault(false)))
+  );
+});
+
 const administratorSubjects = [
   "administrative-bootstrap",
   "desktop-bootstrap",
@@ -212,7 +220,9 @@ export const read = Effect.fn("DeviceResources.read")(function* (
   );
   return {
     administrator: admin,
-    ...(admin && legacyPairs ? { codexTestEnabled: yield* codexTestEnabled() } : {}),
+    ...(admin && (yield* codexTestMode.pipe(Effect.orElseSucceed(() => false)))
+      ? { codexTestEnabled: yield* codexTestEnabled() }
+      : {}),
     devices,
     resources: ordered.map((row) => {
       const provider = catalog.get(row.instanceId);
@@ -262,7 +272,7 @@ export const change = Effect.fn("DeviceResources.change")(function* (
         if (!session) return false;
 
         if (input.action === "codex-test") {
-          if (!admin || !(yield* resourceMode.pipe(Effect.orElseSucceed(() => false))))
+          if (!admin || !(yield* codexTestMode.pipe(Effect.orElseSucceed(() => false))))
             return false;
           yield* sql`UPDATE auth_resource_policy SET codex_test_enabled = ${Number(input.enabled)} WHERE singleton = 1`;
           return true;

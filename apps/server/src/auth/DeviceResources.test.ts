@@ -6,11 +6,14 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { mayStartCodexTest } from "./DeviceExecution.ts";
 import * as DeviceResources from "./DeviceResources.ts";
 
 const provider = (instanceId: string) =>
@@ -298,3 +301,41 @@ it("assigns an independent Codex login on creation and preserves it on edits", (
   );
   expect(edited).toMatchObject({ instance: { config: { homePath: "/private/first" } } });
 });
+
+const codexEnvironment = (demo: boolean) =>
+  ConfigProvider.layer(
+    ConfigProvider.fromEnv({
+      env: {
+        T3CODE_DEVICE_RESOURCE_ACL: "true",
+        ...(demo ? { T3CODE_DEVICE_RESOURCE_REPLAY: "true" } : {}),
+      },
+    }),
+  );
+
+it.effect("only the Replay demo gates administrator Codex turns, including continuations", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const admin = {
+      sessionId: AuthSessionId.make("admin"),
+      subject: "administrative-bootstrap",
+      scopes: new Set([AuthAccessWriteScope]),
+    };
+    const now = yield* DateTime.now;
+    yield* sql`INSERT INTO auth_sessions (session_id,subject,scopes,method,issued_at,expires_at)
+        VALUES (${admin.sessionId},${admin.subject},'[]','browser-session-cookie',${DateTime.formatIso(now)},${DateTime.formatIso(DateTime.add(now, { days: 1 }))})`;
+    const start = mayStartCodexTest(ProviderInstanceId.make("codex"));
+    const toggle = (enabled: boolean) =>
+      DeviceResources.change(admin, { action: "codex-test", enabled });
+    expect(yield* start.pipe(Effect.provide(codexEnvironment(false)))).toBe(true);
+    expect(
+      (yield* DeviceResources.read(admin).pipe(Effect.provide(codexEnvironment(false))))
+        .codexTestEnabled,
+    ).toBeUndefined();
+    expect(yield* toggle(true).pipe(Effect.provide(codexEnvironment(false)))).toBe(false);
+    expect(yield* start).toBe(false);
+    expect(yield* toggle(true)).toBe(true);
+    expect(yield* start).toBe(true);
+    expect(yield* toggle(false)).toBe(true);
+    expect(yield* start).toBe(false);
+  }).pipe(Effect.provide([ServerSettings.layerTest(), Sqlite.layerMemory, codexEnvironment(true)])),
+);
