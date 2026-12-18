@@ -1092,6 +1092,8 @@ export const ServerConfig = Schema.Struct({
   keybindings: ResolvedKeybindingsConfig,
   issues: ServerConfigIssues,
   providers: ServerProviders,
+  /** Paired devices can call shared models without controlling the underlying accounts. */
+  ownedProviderInstanceIds: Schema.optionalKey(Schema.Array(Schema.String)),
   availableEditors: ForwardCompatibleArray(EditorId),
   remoteOpenTargets: Schema.optionalKey(ForwardCompatibleArray(RemoteOpenTarget)),
   /** Hints only; verify each address answers as this environment. */

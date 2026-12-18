@@ -2707,6 +2707,7 @@ export const layerWsRpc = (
           keybindings: [],
           issues: [],
           providers,
+          ownedProviderInstanceIds: [...owned],
           availableEditors: [],
           newProjectsRoot: managedFolders.namedProjectsRoot,
           observability: {

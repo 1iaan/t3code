@@ -16,8 +16,14 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { act, render } from "../../../test/render";
 
+type DeviceConfig = {
+  ownedProviderInstanceIds: string[];
+  environment: { capabilities: { projectProviderInstanceOverrides?: boolean } };
+};
+
 const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
+  config: null as unknown as Atom.Writable<DeviceConfig | null>,
   providerAuthQuery: null as unknown,
   providerAuth: null as ProviderAuthState | null,
   settings: null as unknown as UnifiedSettings,
@@ -43,7 +49,8 @@ vi.mock(import("../../state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
   const providers = Atom.make<ReadonlyArray<ServerProvider>>([]).pipe(Atom.keepAlive);
   state.providers = providers;
-  const config = Atom.make(null);
+  const config = Atom.make<DeviceConfig | null>(null).pipe(Atom.keepAlive);
+  state.config = config;
   const providerAuth = Atom.make(null);
   state.providerAuthQuery = providerAuth;
   const commandLabels = {
@@ -245,10 +252,62 @@ async function setup() {
   state.updateProvider.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.uninstall.mockReset().mockResolvedValue(AsyncResult.success({}));
   state.acceptUrlAuth.mockReset().mockResolvedValue(AsyncResult.success({ accepted: true }));
+  await act(async () => appAtomRegistry.set(state.config, null));
   await setProviders([]);
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it("keeps a device without accounts empty even if it can call a shared model", async () => {
+    await setup();
+    await act(async () =>
+      appAtomRegistry.set(state.config, {
+        ownedProviderInstanceIds: [],
+        environment: { capabilities: {} },
+      }),
+    );
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [codexId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+      },
+    };
+    await setProviders([provider()]);
+    await using _screen = await render(panel());
+    await expect.element(page.getByText("No providers configured.")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Add provider" }).first()).toBeEnabled();
+    expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+  });
+
+  it("shows just the owned account when two Codex accounts are callable", async () => {
+    await setup();
+    await act(async () =>
+      appAtomRegistry.set(state.config, {
+        ownedProviderInstanceIds: [customId],
+        environment: { capabilities: {} },
+      }),
+    );
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [codexId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+        [customId]: {
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          displayName: "Work",
+        },
+      },
+    };
+    await setProviders([provider(), { ...provider(), instanceId: customId, displayName: "Work" }]);
+    await using _screen = await render(panel());
+    await expect.element(page.getByRole("switch", { name: "Enable Work" }).first()).toBeEnabled();
+    await expect
+      .element(page.getByRole("switch", { name: "Enable Codex" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("switch", { name: "Enable Claude" }))
+      .not.toBeInTheDocument();
+  });
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);

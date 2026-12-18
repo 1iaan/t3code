@@ -760,11 +760,16 @@ export function EnvironmentProviderSettings({
     readonly isDirty?: boolean;
   }
 
+  const ownedIds = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.ownedProviderInstanceIds,
+  );
   const instancesByDriver = new Map<
     ProviderDriverKind,
     Array<[ProviderInstanceId, ProviderInstanceConfig]>
   >();
   for (const [rawId, instance] of Object.entries(settings.providerInstances ?? {})) {
+    if (ownedIds && !ownedIds.includes(rawId)) continue;
     const driver = instance.driver;
     const list = instancesByDriver.get(driver) ?? [];
     list.push([rawId as ProviderInstanceId, instance]);
@@ -786,6 +791,7 @@ export function EnvironmentProviderSettings({
     const isDirty = explicitInstance !== undefined;
     const hasDefaultSlot = providerSettings.hasDefaultInstance || explicitInstance !== undefined;
     if (
+      (ownedIds === undefined || (isDirty && ownedIds.includes(defaultInstanceId))) &&
       hasDefaultSlot &&
       !slotTakenByOtherDriver &&
       (driver === "codex" ||
