@@ -3080,6 +3080,84 @@ it.effect("deletes a thread without reading its finished runs' history", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("authorizes Send now against both runs without moving the other queued message", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:device-held-queue");
+    const projectId = ProjectId.make("project:device-held-queue");
+    const device = "device-a";
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("device-create-queue-thread"),
+      threadId,
+      projectId,
+      title: "Device queue",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    for (const id of ["first", "second", "third"]) {
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`device-queue-${id}`),
+        threadId,
+        messageId: DeviceExecution.messageIdForDevice(device, id),
+        text: id,
+        attachments: [],
+        modelSelection:
+          id === "second" ? { ...modelSelection, model: "test-queued" } : modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    const pending = () =>
+      projections.getThreadRecords(threadId, ["runs"]).pipe(Effect.map(({ runs }) => runs));
+    const initial = yield* pending();
+    const active = initial.find((r) => r.status === "starting")!;
+    const selected = initial.find((r) => r.modelSelection.model === "test-queued")!;
+    const promote = (actor: string, workspace: boolean, blocked: string) =>
+      orchestrator
+        .dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: CommandId.make(`send-now-${actor}-${workspace}-${blocked}`),
+          threadId,
+          queuedRunId: selected.id,
+          targetRunId: active.id,
+        })
+        .pipe(
+          Effect.provideService(DeviceExecution.RunControl, {
+            device: actor,
+            mayManageThread: (id) => Effect.succeed(workspace && id === threadId),
+            mayExecute: (target) =>
+              Effect.succeed(
+                target.projectId === projectId && target.modelSelection.model !== blocked,
+              ),
+          }),
+        );
+    for (const rejected of [
+      promote("other", true, "none"),
+      promote(device, false, "none"),
+      promote(device, true, modelSelection.model),
+      promote(device, true, "test-queued"),
+    ]) {
+      assert.isTrue(Result.isFailure(yield* Effect.result(rejected)));
+    }
+    assert.deepEqual(yield* pending(), initial);
+    yield* promote(device, true, "none");
+    const replay = yield* promote(device, true, "none");
+    assert.isTrue(replay.replayed);
+    const after = yield* pending();
+    assert.equal(after.find((r) => r.id === selected.id)?.steerWhenReadyRunId, active.id);
+    assert.equal(after.filter((r) => r.status === "queued" && !r.steerWhenReadyRunId).length, 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("checks device access on model changes and queue edits", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

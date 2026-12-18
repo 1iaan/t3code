@@ -13302,13 +13302,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const emitEvent = emit(events, command);
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
     const modelSelection = queuedRunModelSelection(projection, queuedRun);
+    const target = projection.runs.find((run) => run.id === command.targetRunId);
+    // Send now can join a running turn or start a replacement. Check both
+    // selections under the thread lock before moving or cancelling any queue entry.
+    const control = yield* DeviceExecution.RunControl;
+    if (control !== null) {
+      const { projectId, worktreePath } = projection.thread;
+      if (
+        worktreePath !== null ||
+        !target ||
+        !isLiveRun(target) ||
+        DeviceExecution.deviceForMessage(queuedRun.userMessageId) !== control.device ||
+        DeviceExecution.deviceForMessage(target.userMessageId) !== control.device ||
+        !(yield* control.mayExecute({ projectId, modelSelection })) ||
+        !(yield* control.mayExecute({ projectId, modelSelection: target.modelSelection }))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Workspace or model access denied.",
+        });
+      }
+    }
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
     const goalCommand =
       parsedGoalCommand === null ||
       (yield* goalDriverFor(command, modelSelection.instanceId)) === undefined
         ? null
         : parsedGoalCommand;
-    const target = projection.runs.find((run) => run.id === command.targetRunId);
     const targetMessage = projection.messages.find(
       (message) => message.id === target?.userMessageId,
     );

@@ -2568,6 +2568,7 @@ export const layerWsRpc = (
           case "queued-run.cancel":
           case "prepared-run.retry":
           case "queue.resume":
+          case "queued-message.promote-to-steer":
           case "queued-run.start":
           case "run.interrupt":
           case "thread.model-selection.set":
