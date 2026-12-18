@@ -1,6 +1,5 @@
 import {
   AgentToolsListError,
-  type ModelSelection,
   GitCommandError,
   OrchestrationDispatchCommandError,
 } from "@t3tools/contracts";
@@ -2550,7 +2549,6 @@ export const layerWsRpc = (
         const commandId = CommandId.make(
           `device-resource:${currentSessionId}:${command.commandId}`,
         );
-        const selection = ({ instanceId, model }: ModelSelection) => ({ instanceId, model });
         // Workspace membership covers routine thread operations. Model authority and
         // queued-message ownership are checked against the locked projection.
         switch (command.type) {
@@ -2588,8 +2586,6 @@ export const layerWsRpc = (
             if (command.type === "thread.stop")
               return { ...command, commandId, stopDelegatedTasks: false };
             if (command.type === "run.interrupt") return { ...command, commandId, holdQueue: true };
-            if (command.type === "thread.model-selection.set" || command.type === "provider.switch")
-              return { ...command, commandId, modelSelection: selection(command.modelSelection) };
             if (command.type === "queued-run.edit") {
               const attachments = command.attachments ?? [];
               // Existing files must come from this exact queued message.
@@ -2619,13 +2615,6 @@ export const layerWsRpc = (
                 ))
               )
                 return yield* denied();
-              return {
-                ...command,
-                commandId,
-                ...(command.modelSelection
-                  ? { modelSelection: selection(command.modelSelection) }
-                  : {}),
-              };
             }
             return { ...command, commandId };
           }
@@ -2641,8 +2630,7 @@ export const layerWsRpc = (
           .getThreadShell(command.threadId)
           .pipe(Effect.mapError(denied));
         if (!thread || thread.worktreePath !== null) return yield* denied();
-        const selected = command.modelSelection ?? thread.modelSelection;
-        const modelSelection = selection(selected);
+        const modelSelection = command.modelSelection ?? thread.modelSelection;
         const allowed = yield* DeviceExecution.mayExecute({
           device: currentSessionId,
           projectId: thread.projectId,
@@ -3342,10 +3330,6 @@ export const layerWsRpc = (
                   `device-resource:${currentSessionId}:${request.commandId}`,
                 ),
                 generateTitle: false,
-                modelSelection: {
-                  instanceId: request.modelSelection.instanceId,
-                  model: request.modelSelection.model,
-                },
                 ...(request.initialMessage === undefined
                   ? {}
                   : {
