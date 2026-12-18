@@ -112,9 +112,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             subject: "cli-issued-session",
             method: "bearer-access-token",
           });
-          const request = (token: string, path: string) =>
+          const request = (token: string, path: string, method = "GET") =>
             HttpServerRequest.fromWeb(
               new Request(`http://localhost:${TEST_SERVER_PORT}${path}`, {
+                method,
                 headers: { authorization: `Bearer ${token}` },
               }),
             );
@@ -123,6 +124,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           );
           expect(principal.sessionId).toEqual(legacy.sessionId);
           expect(principal.subject).toBe(DeviceResources.resourceDeviceSubject);
+          const issuer = yield* auth.authenticateHttpRequest(
+            request(legacy.token, "/api/auth/pairing-token", "POST"),
+          );
+          expect(issuer.sessionId).toEqual(legacy.sessionId);
           expect(
             (yield* auth
               .authenticateHttpRequest(request(legacy.token, "/api/auth/clients"))

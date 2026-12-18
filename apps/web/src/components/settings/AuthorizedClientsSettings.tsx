@@ -593,7 +593,11 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
 
 type AuthorizedClientsHeaderActionProps = {
   environmentId: EnvironmentId;
-  onPairingLinkCreated: (result: AuthPairingCredentialResult) => void;
+  inviteOnly?: boolean;
+  onPairingLinkCreated: (
+    result: AuthPairingCredentialResult,
+    scopes: ReadonlyArray<AuthGrantScope>,
+  ) => void;
   clientSessions: ReadonlyArray<ServerClientSessionRecord> | null;
   isRevokingOtherClients: boolean;
   onRevokeOtherClients: () => void;
@@ -603,6 +607,7 @@ type AuthorizedClientsHeaderActionProps = {
 
 export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderAction({
   environmentId,
+  inviteOnly = false,
   onPairingLinkCreated,
   clientSessions,
   isRevokingOtherClients,
@@ -660,7 +665,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
       },
     });
     if (result._tag === "Success") {
-      onPairingLinkCreated(result.value);
+      onPairingLinkCreated(result.value, selectedScopes);
       if (dialogSession === pairingDialogSessionRef.current) {
         handlePairingDialogOpenChange(false);
       }
@@ -687,24 +692,28 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
 
   return (
     <div className="flex flex-wrap items-center justify-end gap-2">
-      <Button
-        size="xs-multiline"
-        className="max-w-full"
-        variant="outline"
-        onClick={() => openUseInAnotherApp(environmentId)}
-      >
-        <PlugIcon className="size-3" />
-        <T>Use in another app (MCP)</T>
-      </Button>
-      <Button
-        size="xs-multiline"
-        className="max-w-full"
-        variant="destructive-outline"
-        disabled={isRevokingOtherClients || !canRevokeOtherClients(clientSessions)}
-        onClick={() => void onRevokeOtherClients()}
-      >
-        {isRevokingOtherClients ? gt`Revoking…` : gt`Revoke others`}
-      </Button>
+      {!inviteOnly && (
+        <>
+          <Button
+            size="xs-multiline"
+            className="max-w-full"
+            variant="outline"
+            onClick={() => openUseInAnotherApp(environmentId)}
+          >
+            <PlugIcon className="size-3" />
+            <T>Use in another app (MCP)</T>
+          </Button>
+          <Button
+            size="xs-multiline"
+            className="max-w-full"
+            variant="destructive-outline"
+            disabled={isRevokingOtherClients || !canRevokeOtherClients(clientSessions)}
+            onClick={() => void onRevokeOtherClients()}
+          >
+            {isRevokingOtherClients ? gt`Revoking…` : gt`Revoke others`}
+          </Button>
+        </>
+      )}
       {pairingDenial !== undefined ? (
         <ManagedControl reason={pairingDenial}>
           <Button size="xs-multiline" className="max-w-full" variant="default" disabled>

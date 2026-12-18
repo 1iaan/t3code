@@ -1662,6 +1662,7 @@ export const make = Effect.gen(function* () {
           if (session.subject !== resourceDeviceSubject) return true;
           const pathname = Option.getOrNull(requestUrl(request))?.pathname ?? "";
           return (
+            (request.method === "POST" && pathname === "/api/auth/pairing-token") ||
             [
               "/api/projects",
               "/api/orchestration/shell",

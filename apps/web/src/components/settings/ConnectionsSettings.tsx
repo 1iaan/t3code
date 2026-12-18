@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
@@ -16,6 +17,7 @@ import {
   allowsPreviewTunnel,
   isManagedSettingPath,
   type AuthClientSession,
+  type AuthGrantScope,
   type AuthPairingLink,
   type AuthPairingCredentialResult,
   type AdvertisedEndpoint,
@@ -360,10 +362,28 @@ function ConnectionsSettingsContent({
   const [createdPairingCredentials, setCreatedPairingCredentials] = useState<
     ReadonlyMap<string, string>
   >(() => new Map());
-  const [newestPairingLinkId, setNewestPairingLinkId] = useState<string | null>(null);
-  const handlePairingLinkCreated = (created: AuthPairingCredentialResult) => {
+  const [issued, setIssued] = useState<{
+    environmentId: EnvironmentId;
+    link: ReturnType<typeof toDesktopPairingLinkRecord>;
+  } | null>(null);
+  const newestPairingLinkId = issued?.environmentId === accessEnvironmentId ? issued.link.id : null;
+  const handlePairingLinkCreated = (
+    created: AuthPairingCredentialResult,
+    scopes: ReadonlyArray<AuthGrantScope>,
+  ) => {
+    if (!accessEnvironmentId) return;
     setCreatedPairingCredentials((current) => new Map(current).set(created.id, created.credential));
-    setNewestPairingLinkId(created.id);
+    setIssued({
+      environmentId: accessEnvironmentId,
+      link: {
+        id: created.id,
+        ...(created.label ? { label: created.label } : {}),
+        scopes,
+        subject: "resource-paired-device",
+        createdAt: new Date().toISOString(),
+        expiresAt: DateTime.formatIso(created.expiresAt),
+      },
+    });
   };
   const [revokingDesktopPairingLinkId, setRevokingDesktopPairingLinkId] = useState<string | null>(
     null,
@@ -496,6 +516,9 @@ function ConnectionsSettingsContent({
   const isLoadingDesktopAccessManagement =
     authAccessChanges.isPending && authAccessChanges.data === null;
   const desktopPairingLinks = (() => {
+    // Devices can display their own freshly issued link without subscribing to all clients.
+    if (!canReadAccess && hasWriteAccess && issued?.environmentId === accessEnvironmentId)
+      return [issued.link];
     const event = authAccessChanges.data;
     if (event?.type !== "snapshot") return [];
     return sortDesktopPairingLinks(
@@ -1498,14 +1521,12 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
             ) : null}
           </SettingsSection>
 
-          {canReadAccess || canWriteAccess ? (
+          {canReadAccess || hasWriteAccess ? (
             <FoldedSettingsSection
               id="authorized-clients"
               title={gt`Authorized clients`}
               collapsedContent={
-                canReadAccess && newestPairingLink
-                  ? renderPairingClientsList([newestPairingLink], [])
-                  : undefined
+                newestPairingLink ? renderPairingClientsList([newestPairingLink], []) : undefined
               }
               summary={summarizeAuthorizedClients(
                 desktopClientSessions,
@@ -1513,8 +1534,9 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                 m,
               )}
               control={
-                canWriteAccess ? (
+                hasWriteAccess ? (
                   <AuthorizedClientsHeaderAction
+                    inviteOnly={restricted}
                     environmentId={accessEnvironmentId}
                     delegatableScopes={currentSessionScopes ?? []}
                     resourcePairing={resourcePairing}
@@ -1538,7 +1560,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                 className="max-h-[22.5rem]"
                 data-testid="authorized-clients-scroll-area"
               >
-                {canReadAccess ? (
+                {canReadAccess || newestPairingLink ? (
                   renderAuthorizedClients()
                 ) : (
                   <p className="px-4 py-3 text-xs text-muted-foreground">
