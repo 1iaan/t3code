@@ -1,3 +1,4 @@
+import { answerMessageKey } from "@t3tools/contracts";
 import {
   isCompactionCommandMessage,
   type ModelSelection,
@@ -14,7 +15,7 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 export const isShownUserMessageItem = (item: OrchestrationV2TurnItem): boolean =>
   item.type === "user_message" &&
   !(item.inputIntent === "queued_turn" && item.status === "pending") &&
-  !item.messageId.startsWith("async-answer:") &&
+  !answerMessageKey(item.messageId).startsWith("async-answer:") &&
   !isCompactionCommandMessage({ role: "user", ...item });
 
 type ModelSwitchRun = OrchestrationV2ThreadProjection["runs"][number];

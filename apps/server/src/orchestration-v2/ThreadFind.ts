@@ -1,3 +1,4 @@
+import { answerMessageKey } from "@t3tools/contracts";
 import {
   OrchestrationV2TurnItemJson,
   type OrchestrationV2ProjectedTurnItem,
@@ -499,7 +500,10 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           payloads.filter(
             (row) =>
               row.type !== "user_input_request" &&
-              !(row.type === "user_message" && foldedAnswerRunIds.get(row.entryId) === row.runId),
+              !(
+                row.type === "user_message" &&
+                foldedAnswerRunIds.get(answerMessageKey(row.entryId)) === row.runId
+              ),
           );
         const documents = new Map<number, FindDocument & RenderedDocument>();
         const count = Effect.fnUntraced(function* (row: FindPayload | RenderedDocument) {

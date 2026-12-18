@@ -2572,6 +2572,8 @@ export const layerWsRpc = (
           case "run.interrupt":
           case "thread.model-selection.set":
           case "provider.switch":
+          case "runtime-request.respond":
+          case "thread.user-input.dismiss":
           case "queued-run.edit": {
             yield* checkThreadRead(command.threadId).pipe(Effect.mapError(denied));
             if (command.type === "thread.metadata.update") {
@@ -2586,6 +2588,11 @@ export const layerWsRpc = (
             if (command.type === "thread.stop")
               return { ...command, commandId, stopDelegatedTasks: false };
             if (command.type === "run.interrupt") return { ...command, commandId, holdQueue: true };
+            if (command.type === "runtime-request.respond" && command.attachmentsByQuestionId) {
+              const attachments = Object.values(command.attachmentsByQuestionId).flat();
+              if (!(yield* maySendDeviceAttachments(currentSessionId, { attachments })))
+                return yield* denied();
+            }
             if (command.type === "queued-run.edit") {
               const attachments = command.attachments ?? [];
               // Existing files must come from this exact queued message.

@@ -1046,52 +1046,57 @@ describe("native provider presentation in the v2 timeline", () => {
     item,
   });
 
-  it("keeps async answers in the question row, including incrementally appended replies", () => {
-    const requestId = RuntimeRequestId.make("question");
-    const question: OrchestrationV2TurnItem = {
-      ...base,
-      type: "user_input_request",
-      requestId,
-      questions: [],
-      questionAnswer: { requestId, answers: { color: "Blue" }, attachmentsByQuestionId: {} },
-    };
-    const reply: OrchestrationV2TurnItem = {
-      ...base,
-      id: TurnItemId.make("answer"),
-      type: "user_message",
-      messageId: MessageId.make(`async-answer:${requestId}`),
-      inputIntent: "steer",
-      text: "Which color?\nBlue",
-      createdBy: "user",
-      creationSource: "server",
-      attachments: [],
-    };
-    const input = { visibleTurnItems: [visible(question)], optimisticMessages: [] };
-    const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState(input);
-    const nextInput = { ...input, visibleTurnItems: [...input.visibleTurnItems, visible(reply)] };
-    const next = deriveTimelineEntriesFromVisibleTurnItemsWithState(nextInput, previous);
-    expect(next.entries).toEqual(deriveTimelineEntriesFromVisibleTurnItems(nextInput));
-    expect(next.entries).toHaveLength(1);
-    const replyFirst = { ...input, visibleTurnItems: [visible(reply)] };
-    const replyProjection = deriveTimelineEntriesFromVisibleTurnItemsWithState(replyFirst);
-    const questionAfterReply = {
-      ...input,
-      visibleTurnItems: [...replyFirst.visibleTurnItems, visible(question)],
-    };
-    expect(
-      deriveTimelineEntriesFromVisibleTurnItemsWithState(questionAfterReply, replyProjection)
-        .entries,
-    ).toEqual(deriveTimelineEntriesFromVisibleTurnItems(questionAfterReply));
+  it.each(["", "device-resource:device-b:"])(
+    "keeps async answers in the question row, including incrementally appended replies (%s)",
+    (prefix) => {
+      const requestId = RuntimeRequestId.make("question");
+      const question: OrchestrationV2TurnItem = {
+        ...base,
+        type: "user_input_request",
+        requestId,
+        questions: [],
+        questionAnswer: { requestId, answers: { color: "Blue" }, attachmentsByQuestionId: {} },
+      };
+      const reply: OrchestrationV2TurnItem = {
+        ...base,
+        id: TurnItemId.make("answer"),
+        type: "user_message",
+        messageId: MessageId.make(`${prefix}async-answer:${requestId}`),
+        inputIntent: "steer",
+        text: "Which color?\nBlue",
+        createdBy: "user",
+        creationSource: "server",
+        attachments: [],
+      };
+      const input = { visibleTurnItems: [visible(question)], optimisticMessages: [] };
+      const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState(input);
+      const nextInput = { ...input, visibleTurnItems: [...input.visibleTurnItems, visible(reply)] };
+      const next = deriveTimelineEntriesFromVisibleTurnItemsWithState(nextInput, previous);
+      expect(next.entries).toEqual(deriveTimelineEntriesFromVisibleTurnItems(nextInput));
+      expect(next.entries).toHaveLength(1);
+      const replyFirst = { ...input, visibleTurnItems: [visible(reply)] };
+      const replyProjection = deriveTimelineEntriesFromVisibleTurnItemsWithState(replyFirst);
+      const questionAfterReply = {
+        ...input,
+        visibleTurnItems: [...replyFirst.visibleTurnItems, visible(question)],
+      };
+      expect(
+        deriveTimelineEntriesFromVisibleTurnItemsWithState(questionAfterReply, replyProjection)
+          .entries,
+      ).toEqual(deriveTimelineEntriesFromVisibleTurnItems(questionAfterReply));
 
-    expect(next.entries[0]).toMatchObject({
-      kind: "work",
-      entry: { questionAnswer: question.questionAnswer },
-    });
-    expect(
-      deriveTimelineEntriesFromVisibleTurnItems({ ...input, visibleTurnItems: [visible(reply)] })[0]
-        ?.kind,
-    ).toBe("message");
-  });
+      expect(next.entries[0]).toMatchObject({
+        kind: "work",
+        entry: { questionAnswer: question.questionAnswer },
+      });
+      expect(
+        deriveTimelineEntriesFromVisibleTurnItems({
+          ...input,
+          visibleTurnItems: [visible(reply)],
+        })[0]?.kind,
+      ).toBe("message");
+    },
+  );
 
   it("excludes checkpoint-only work from the timeline", () => {
     const message: OrchestrationV2TurnItem = {

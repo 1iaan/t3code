@@ -15,6 +15,13 @@ export const deviceMessagePrefix = "device-resource:";
 export const messageIdForDevice = (device: string, messageId: string) =>
   MessageId.make(`${deviceMessagePrefix}${device}:${messageId}`);
 
+/** Match a follow-up to its question card without removing its dispatch identity. */
+export function answerMessageKey(id: string): string {
+  if (!id.startsWith(deviceMessagePrefix)) return id;
+  const start = id.indexOf(":", deviceMessagePrefix.length) + 1;
+  return id.startsWith("async-answer:", start) ? id.slice(start) : id;
+}
+
 export const ServerAuthPolicy = Schema.Literals([
   "desktop-managed-local",
   "loopback-browser",

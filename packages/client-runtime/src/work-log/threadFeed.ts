@@ -1,3 +1,4 @@
+import { answerMessageKey } from "@t3tools/contracts";
 import type { ThreadPendingApproval, ThreadPendingUserInput } from "../state/threadRequests.ts";
 import { linkRequestTargetName } from "../linkRequest.ts";
 import {
@@ -3008,7 +3009,7 @@ export function buildThreadFeed(
       continue;
     if (
       item.type === "user_message" &&
-      foldedAnswerRunIdByMessageId.get(item.messageId) === item.runId
+      foldedAnswerRunIdByMessageId.get(answerMessageKey(item.messageId)) === item.runId
     )
       continue;
     if (
@@ -3157,7 +3158,7 @@ export function buildThreadFeed(
     return entry;
   };
   for (const message of anchoredMessages) {
-    if (retainedMessageIds.has(message.id)) continue;
+    if (retainedMessageIds.has(answerMessageKey(message.id))) continue;
     retainedMessageIds.add(message.id);
     const entry = appendLocalMessage(message);
     const insertionIndex = entries.findIndex(

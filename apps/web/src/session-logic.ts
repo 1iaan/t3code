@@ -1,3 +1,4 @@
+import { answerMessageKey } from "@t3tools/contracts";
 import type { ThreadStructure, ThreadStructureRuntime } from "@t3tools/client-runtime/state/shell";
 import { msg, plural, part } from "gt-react";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
@@ -637,7 +638,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     if (
       item.type === "user_message" &&
-      foldedAnswerRunIdByMessageId.get(item.messageId) === item.runId
+      foldedAnswerRunIdByMessageId.get(answerMessageKey(item.messageId)) === item.runId
     )
       continue;
     const createdAt = projectedItemCreatedAt(row);
@@ -802,7 +803,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     ...foldedAnswerRunIdByMessageId.keys(),
   ]);
   for (const message of input.anchoredMessages ?? []) {
-    if (retainedMessageIds.has(message.id)) continue;
+    if (retainedMessageIds.has(answerMessageKey(message.id))) continue;
     retainedMessageIds.add(message.id);
     const entry: TimelineEntry = {
       id: message.id,
@@ -1033,7 +1034,8 @@ function reuseTimelineEntries(
       .some(
         ({ item }) =>
           (item.type === "user_input_request" && item.questionAnswer !== undefined) ||
-          (item.type === "user_message" && item.messageId.startsWith("async-answer:")),
+          (item.type === "user_message" &&
+            answerMessageKey(item.messageId).startsWith("async-answer:")),
       )
   )
     return null;

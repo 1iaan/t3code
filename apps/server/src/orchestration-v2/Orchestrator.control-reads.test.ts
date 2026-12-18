@@ -2866,7 +2866,7 @@ it.effect("a message waits for the worktree a launch is still preparing", () =>
   }).pipe(Effect.provide(Layer.mergeAll(layerTest, WorktreeSetupTracker.layer))),
 );
 
-it.effect("refuses a live question answer keyed by an unknown question id", () =>
+const checkQuestionResponse = (mode: "live" | "message") =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -2921,7 +2921,8 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
         nativeRequestRef: null,
         kind: "user_input",
         status: "pending",
-        responseCapability: { type: "live", providerSessionId: sessionId },
+        responseCapability:
+          mode === "message" ? { type: "message" } : { type: "live", providerSessionId: sessionId },
         createdAt: now,
         resolvedAt: null,
       },
@@ -2985,6 +2986,39 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
         ],
       },
     });
+    if (mode === "message") {
+      const answer = (workspace: boolean, model: boolean) =>
+        orchestrator
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`device-answer-${workspace}-${model}`),
+            threadId,
+            requestId,
+            answers: { [questionId]: "Continue" },
+          })
+          .pipe(
+            Effect.provideService(DeviceExecution.RunControl, {
+              device: "device-b",
+              mayManageThread: (id) => Effect.succeed(workspace && id === threadId),
+              mayExecute: (target) =>
+                Effect.succeed(
+                  model &&
+                    target.modelSelection.model === modelSelection.model &&
+                    target.modelSelection.instanceId === modelSelection.instanceId,
+                ),
+            }),
+          );
+      assert.isTrue(Result.isFailure(yield* Effect.result(answer(false, true))));
+      assert.isTrue(Result.isFailure(yield* Effect.result(answer(true, false))));
+      assert.equal((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "pending");
+      yield* answer(true, true);
+      yield* answer(true, true);
+      const projection = yield* projections.getThreadProjection(threadId);
+      assert.equal(projection.runtimeRequests[0]?.status, "resolved");
+      assert.lengthOf(projection.runs, 1);
+      assert.equal(DeviceExecution.deviceForMessage(projection.runs[0]?.userMessageId), "device-b");
+      return;
+    }
     const commandId = CommandId.make("respond-unknown-answer-key");
     const result = yield* orchestrator
       .dispatch({
@@ -2998,7 +3032,13 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
     assert.isTrue(Result.isFailure(result));
     assert.equal((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "pending");
     assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
-  }).pipe(Effect.provide(layerTest)),
+  }).pipe(Effect.provide(layerTest));
+it.effect("refuses a live question answer keyed by an unknown question id", () =>
+  checkQuestionResponse("live"),
+);
+it.effect(
+  "checks both grants before answering a saved question and attributes the follow-up to the replying device",
+  () => checkQuestionResponse("message"),
 );
 
 it.effect("deletes a thread without reading its finished runs' history", () =>

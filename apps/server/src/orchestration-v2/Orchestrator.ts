@@ -12723,6 +12723,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         );
       }
+      const control = yield* DeviceExecution.RunControl;
+      if (control && providerSessionId !== null) {
+        // A live reply is delivered to the running provider, even after a model switch.
+        const { thread, runs } = yield* loadProjectionForCommand(command, ["runs"], {
+          runIds: context.node?.runId ? [context.node.runId] : [],
+        });
+        const run = runs.find((candidate) => candidate.id === context.node?.runId);
+        if (
+          !run ||
+          thread.worktreePath !== null ||
+          (runtimeRequest.kind !== "user_input" &&
+            DeviceExecution.deviceForMessage(run.userMessageId) !== control.device) ||
+          !(yield* control.mayExecute({
+            projectId: thread.projectId,
+            modelSelection: run.modelSelection,
+          }))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Workspace or model access denied.",
+          });
+        }
+      }
       const providerSession = context.session;
       if (providerSessionId !== null && providerSession === undefined) {
         return yield* new OrchestratorDispatchError({
@@ -12779,6 +12803,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .getThread(command.threadId)
           .pipe(mapDispatchError(command));
         yield* refuseMovedThread(command, thread.handoff);
+        // A message-mode answer starts a new turn. Check before consuming the question.
+        if (
+          control &&
+          (thread.worktreePath !== null ||
+            !(yield* control.mayExecute({
+              projectId: thread.projectId,
+              modelSelection: thread.modelSelection,
+            })))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Workspace or model access denied.",
+          });
+        }
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         if (
           !resolveProjectProviderInstanceEnabled(
@@ -13002,7 +13041,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } = yield* projectionStore
           .getRunningTurnContext(command.threadId)
           .pipe(mapDispatchError(command));
-        if (activeRun && activeProviderTurn && activeProviderThread?.providerSessionId) {
+        if (
+          activeRun &&
+          activeProviderTurn &&
+          activeProviderThread?.providerSessionId &&
+          (!control ||
+            (DeviceExecution.deviceForMessage(activeRun.userMessageId) === control.device &&
+              (yield* control.mayExecute({
+                projectId: (yield* projectionStore
+                  .getThread(command.threadId)
+                  .pipe(mapDispatchError(command))).projectId,
+                modelSelection: activeRun.modelSelection,
+              }))))
+        ) {
           const activeSession = yield* providerSessions
             .get(activeProviderThread.providerSessionId)
             .pipe(
@@ -13026,7 +13077,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           type: "message.dispatch" as const,
           commandId: command.commandId,
           threadId: command.threadId,
-          messageId: MessageId.make(`async-answer:${command.requestId}`),
+          messageId: control
+            ? DeviceExecution.messageIdForDevice(
+                control.device,
+                `async-answer:${command.requestId}`,
+              )
+            : MessageId.make(`async-answer:${command.requestId}`),
           text: replies.join("\n\n"),
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
           createdBy: "user" as const,
