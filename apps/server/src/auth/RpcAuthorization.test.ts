@@ -59,9 +59,17 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.providerAuthStart,
       WS_METHODS.providerAuthLogout,
       WS_METHODS.providerAuthSubscribe,
+      WS_METHODS.providerInstallSubscribe,
     ]) {
       expect(allowed(method, { instanceId: "mine" })).toBe(true);
       expect(allowed(method, { instanceId: "shared" })).toBe(false);
+    }
+    for (const method of [
+      WS_METHODS.providerInstallStart,
+      WS_METHODS.providerInstallCancel,
+      WS_METHODS.providerInstallRemove,
+    ]) {
+      expect(allowed(method, { instanceId: "mine" })).toBe(false);
     }
   });
 

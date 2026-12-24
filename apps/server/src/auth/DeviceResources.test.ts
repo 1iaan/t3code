@@ -64,6 +64,46 @@ it.effect("filters catalog access by provider instance and active session", () =
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
 
+it.effect("binds a rendered chart to its completed tool, thread and live workspace grant", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const issued = yield* DateTime.now;
+    const now = DateTime.formatIso(issued);
+    const expires = DateTime.formatIso(DateTime.add(issued, { days: 1 }));
+    const id = "thread-a-00000000-0000-4000-8000-000000000003-html";
+    for (const session of ["owner", "viewer"]) {
+      yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+        VALUES (${session}, ${DeviceResources.resourceDeviceSubject}, '[]', 'browser-session-cookie', ${now}, ${expires})`;
+    }
+    yield* sql`INSERT INTO projection_projects
+      (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES ('p', 'Test', '/test', '[]', ${now}, ${now})`;
+    yield* sql`INSERT INTO auth_resources (kind, resource_id, owner_session_id)
+      VALUES ('workspace', 'p', 'owner')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads
+      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES ('thread-a', 'p', 'Test', 'codex', 'default', 'default', ${now}, ${now}, '{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json, inline_work_output)
+      VALUES ('item', 'thread-a', 1, 'dynamic_tool', 'completed', ${now},
+        json_object('toolName','t3-code.html_render','output',json_object('htmlRender',
+          json_object('attachmentId', ${id}, 'title','Chart','height',300))), 1)`;
+    const read = DeviceResources.mayReadHtmlRender;
+    expect(yield* read("owner", id)).toBe(true);
+    expect(yield* read("viewer", id)).toBe(false);
+    yield* sql`INSERT INTO auth_resource_grants (session_id, resource_key)
+      SELECT 'viewer', id FROM auth_resources WHERE kind = 'workspace' AND resource_id = 'p'`;
+    expect(yield* read("viewer", id)).toBe(true);
+    yield* sql`DELETE FROM auth_resource_grants WHERE session_id = 'viewer'`;
+    expect(yield* read("viewer", id)).toBe(false);
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status = 'failed'`;
+    expect(yield* read("owner", id)).toBe(false);
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status = 'completed',
+      payload_json = json_set(payload_json, '$.toolName', 'other')`;
+    expect(yield* read("owner", id)).toBe(false);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
 it.effect("checks that a resource owner is still paired before changing shares", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -238,7 +278,23 @@ it.effect("keeps each device's provider private, even when the model slug matche
       yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
         VALUES (${id}, ${subject}, '[]', 'browser-session-cookie', ${now}, ${expires})`;
     }
-    const first = provider("first");
+    const weekly = {
+      id: "secondary",
+      kind: "weekly",
+      label: "Weekly",
+      usedPercent: 35,
+      resetsAt: "2026-12-07T00:00:00.000Z",
+    } as const;
+    const first = {
+      ...provider("first"),
+      usageLimits: {
+        checkedAt: now,
+        windows: [weekly],
+        credentialFingerprint: "owner-credential",
+        resetCredits: { availableCount: 1, nextCreditId: "owner-credit" },
+        externalUsage: { label: "Billing", url: "https://example.org/private" },
+      },
+    };
     const second = provider("second");
     const catalog = [first, second];
     yield* DeviceResources.recordProviderEdit(a, first.instanceId, undefined, {
@@ -269,6 +325,10 @@ it.effect("keeps each device's provider private, even when the model slug matche
     expect(yield* DeviceResources.change(actor(a), grant, catalog)).toBe(true);
     const visible = yield* DeviceResources.visibleProviders(b, catalog);
     expect(visible.map((p) => p.instanceId)).toEqual(["first", "second"]);
+    expect(visible[0]?.usageLimits).toEqual({ checkedAt: now, windows: [weekly] });
+    expect((yield* DeviceResources.visibleProviders(a, catalog))[0]?.usageLimits).toEqual(
+      first.usageLimits,
+    );
     expect(visible[0]).not.toHaveProperty("runtimePaths");
     expect(yield* DeviceResources.ownedProviderIds(b)).toEqual(new Set(["second"]));
     expect(yield* DeviceResources.change(actor(b), { ...grant, device: c }, catalog)).toBe(false);

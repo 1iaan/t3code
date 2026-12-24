@@ -648,6 +648,8 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (input: {
   readonly resource: AssetResource;
   readonly deviceSessionId?: string;
+  /** Set only for a verified html_render output. Never taken from the asset request. */
+  readonly deviceHtmlRender?: true;
   readonly workspaceRoot?: string;
   readonly projectFaviconPath?: string;
   /** Where a cloned project's checkout stands, while the clone tracker still knows it. */
@@ -788,7 +790,8 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         );
       }
       const download =
-        input.deviceSessionId !== undefined ||
+        (input.deviceSessionId !== undefined &&
+          !(input.deviceHtmlRender && inlinePreviewMimeType === "text/html")) ||
         (isGenericFile && !isVideo && inlinePreviewMimeType === undefined);
       // A client-named type is kept only where it cannot make the bytes render as a document.
       const mimeType =
@@ -1036,7 +1039,11 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
 export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   token: string,
   relativePath: string,
-  authorizeDeviceAttachment?: (sessionId: string, attachmentId: string) => Effect.Effect<boolean>,
+  authorizeDeviceAttachment?: (
+    sessionId: string,
+    attachmentId: string,
+    inlineHtml: boolean,
+  ) => Effect.Effect<boolean>,
 ) {
   const [encodedPayload, signature] = token.split(".");
   if (!encodedPayload || !signature) return null;
@@ -1055,8 +1062,11 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     const deviceAccess =
       claims.deviceSessionId === undefined
         ? undefined
-        : (authorizeDeviceAttachment?.(claims.deviceSessionId, claims.attachmentId) ??
-          Effect.succeed(false));
+        : (authorizeDeviceAttachment?.(
+            claims.deviceSessionId,
+            claims.attachmentId,
+            !claims.download && claims.mimeType === "text/html",
+          ) ?? Effect.succeed(false));
     if (deviceAccess !== undefined && !(yield* deviceAccess)) return null;
     const config = yield* ServerConfig.ServerConfig;
     const attachmentPath = resolveAttachmentPathById({

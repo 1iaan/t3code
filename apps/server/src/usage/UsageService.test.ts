@@ -1619,6 +1619,24 @@ describe("UsageService", () => {
       const summary = yield* service.readSummary(WINDOW);
       // claude-work is disabled, so its 7 tokens are neither read nor offered for access.
       assert.strictEqual(totalOutputTokens(summary), 52);
+      const scoped = { ...WINDOW, maxStaleMs: 60_000 };
+      const shared = yield* service.readSummary(scoped, new Set(["codex-work"]));
+      assert.strictEqual(totalOutputTokens(shared), 34);
+      assert.isTrue(shared.sources.every((source) => source.fingerprint.provider === "codex"));
+      assert.deepStrictEqual(shared.accessRequests, []);
+      assert.notInclude(JSON.stringify(shared), JSON.stringify(home).slice(1, -1));
+      assert.strictEqual(
+        shared.buckets[0]?.sourcePath,
+        shared.sources[0]?.fingerprint.resolvedHomePath,
+      );
+      const revoked = yield* service.readSummary(
+        { ...scoped, ifRevision: shared.revision },
+        new Set(),
+      );
+      assert.deepStrictEqual(revoked.buckets, []);
+      assert.deepStrictEqual(revoked.sources, []);
+      assert.isUndefined(revoked.notModified);
+      assert.strictEqual(totalOutputTokens(yield* service.readSummary(scoped)), 52);
       assert.isFalse(
         summary.sources.some(
           (source) => source.fingerprint.resolvedHomePath === NodePath.join(claudeHome, "projects"),
@@ -1696,6 +1714,9 @@ describe("UsageService", () => {
         const denied = yield* service.readSummary(WINDOW);
         assert.isFalse(denied.buckets.some((bucket) => bucket.provider === "claude"));
         assert.deepStrictEqual(denied.accessRequests, []);
+        const device = yield* service.readSummary(WINDOW, new Set(["claudeAgent"]));
+        assert.deepStrictEqual(device.buckets, []);
+        assert.deepStrictEqual(device.accessRequests, []);
       }).pipe(
         Effect.scoped,
         Effect.provide(

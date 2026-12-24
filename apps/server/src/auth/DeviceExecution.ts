@@ -115,15 +115,8 @@ export const grantableProviders = Effect.fn("DeviceExecution.grantableProviders"
     Effect.orElseSucceed(() => undefined),
   );
   if (!settings) return [];
-  const ready = providers.filter(
-    (provider) =>
-      provider.enabled &&
-      provider.installed &&
-      provider.availability !== "unavailable" &&
-      (provider.status === "ready" || provider.status === "warning") &&
-      provider.auth.status !== "unauthenticated",
-  );
-  return ready.flatMap((provider) => {
+  // Sharing is a configuration action. Availability can change during a save.
+  return providers.flatMap((provider) => {
     const hidden = settings.providerModelPreferences?.[provider.instanceId]?.hiddenModels ?? [];
     const order = new Map(
       (settings.providerModelPreferences?.[provider.instanceId]?.modelOrder ?? []).map(

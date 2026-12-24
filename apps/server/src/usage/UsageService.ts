@@ -298,10 +298,68 @@ const decodeCachedSources = Schema.decodeUnknownOption(
   }),
 );
 
+// Scope the settings before computing any cache keys or resolving transcript directories.
+// A model grant never substitutes for the account owner's consent to read local history.
+function deviceUsageSettings(
+  settings: ServerSettingsValue,
+  allowed: ReadonlySet<string>,
+): ServerSettingsValue {
+  return {
+    ...settings,
+    providerInstances: Object.fromEntries(
+      // Some readers (e.g. Antigravity) need denied IDs to exclude their managed homes.
+      Object.entries(settings.providerInstances).map(([id, instance]) => [
+        id,
+        allowed.has(id) && instance.usageAccess === "allowed"
+          ? instance
+          : { ...instance, usageAccess: "denied" as const },
+      ]),
+    ),
+  };
+}
+
+// The client joins buckets to sources by path. Keep that join without sending filesystem
+// paths, host names, account identifiers, raw probe errors or prompts to grant access.
+function deviceUsageSummary(input: UsageSummaryInput, summary: UsageSummary): UsageSummary {
+  const ids = new Map<string, string>();
+  const sourceId = (value: string) => {
+    const existing = ids.get(value);
+    if (existing !== undefined) return existing;
+    const id = `source-${hashCacheDiscriminator(value)}`;
+    ids.set(value, id);
+    return id;
+  };
+  const buckets = summary.buckets.map((bucket) =>
+    bucket.sourcePath ? { ...bucket, sourcePath: sourceId(bucket.sourcePath) } : bucket,
+  );
+  return {
+    ...summary,
+    accessRequests: [],
+    buckets,
+    revision: computeUsageSummaryRevision(input, buckets),
+    sources: summary.sources.map(({ fingerprint, ...source }) => ({
+      ...source,
+      message: null,
+      fingerprint: {
+        provider: fingerprint.provider,
+        resolvedHomePath: sourceId(fingerprint.resolvedHomePath),
+        hostId: sourceId(fingerprint.hostId),
+        volumeId: fingerprint.volumeId ? sourceId(fingerprint.volumeId) : "",
+        ...(fingerprint.physicalSourceId
+          ? { physicalSourceId: sourceId(fingerprint.physicalSourceId) }
+          : {}),
+      },
+    })),
+  };
+}
+
 export class UsageService extends Context.Service<
   UsageService,
   {
-    readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
+    readonly readSummary: (
+      input: UsageSummaryInput,
+      allowedInstances?: ReadonlySet<string>,
+    ) => Effect.Effect<UsageSummary, UsageReadError>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
   }
 >()("t3/usage/UsageService") {}
@@ -2348,11 +2406,15 @@ export const make = Effect.gen(function* () {
 
   const readSummary = Effect.fn("UsageService.readSummary")(function* (
     requested: UsageSummaryInput,
+    allowedInstances?: ReadonlySet<string>,
   ) {
     const { modelFilter: requestedFilter, ifRevision, ...unfiltered } = requested;
     const modelFilter = canonicalModelFilter(requestedFilter);
     const input = modelFilter === undefined ? unfiltered : { ...unfiltered, modelFilter };
-    const settings = yield* readSettings;
+    const allSettings = yield* readSettings;
+    const settings = allowedInstances
+      ? deviceUsageSettings(allSettings, allowedInstances)
+      : allSettings;
     const provisional = input.provisional === true && input.awaitRefresh !== true;
     const key = scanKey(input, settings, provisional);
     const deferred = yield* Effect.uninterruptible(
@@ -2377,7 +2439,8 @@ export const make = Effect.gen(function* () {
         return created;
       }),
     );
-    const summary = yield* Deferred.await(deferred);
+    const result = yield* Deferred.await(deferred);
+    const summary = allowedInstances ? deviceUsageSummary(input, result) : result;
     if (
       ifRevision !== undefined &&
       summary.revision !== undefined &&

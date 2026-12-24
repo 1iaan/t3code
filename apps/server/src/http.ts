@@ -71,7 +71,7 @@ import { AssetSigner } from "./assets/AssetSigner.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as SqlClient from "effect/sql/SqlClient";
-import { attachmentThread, resourceDeviceSubject } from "./auth/DeviceResources.ts";
+import { attachmentThread, mayReadHtmlRender, resourceDeviceSubject } from "./auth/DeviceResources.ts";
 import { isDirectRouteRequest } from "./auth/utils.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
@@ -729,7 +729,7 @@ export const layerAssetRoute = HttpRouter.add(
     const asset = yield* resolveAsset(
       suffix.slice(0, separatorIndex),
       suffix.slice(separatorIndex + 1),
-      (device, attachmentId) =>
+      (device, attachmentId, inlineHtml) =>
         Effect.gen(function* () {
           if (Option.isNone(auth) || Option.isNone(sql)) return false;
           const session = yield* auth.value.authenticateHttpRequest(request);
@@ -739,6 +739,11 @@ export const layerAssetRoute = HttpRouter.add(
             !session.scopes.includes(AuthOrchestrationReadScope)
           )
             return false;
+          if (inlineHtml) {
+            return yield* mayReadHtmlRender(device, attachmentId).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql.value),
+            );
+          }
           if (
             yield* ownsPendingUpload(device, attachmentId).pipe(
               Effect.provideService(AssetSigner, signer),

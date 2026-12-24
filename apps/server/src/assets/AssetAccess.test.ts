@@ -1439,6 +1439,35 @@ describe("AssetAccess", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("only a verified render can be inline on a device and remains revocable", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const attachmentId = "thread-1-00000000-0000-4000-8000-000000000003-html";
+      yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+      yield* fs.writeFileString(path.join(config.attachmentsDir, `${attachmentId}.html`), "<p>chart</p>");
+      for (const verified of [false, true]) {
+        const url = yield* issueAssetUrl({
+          deviceSessionId: "viewer",
+          ...(verified ? { deviceHtmlRender: true as const } : {}),
+          resource: { _tag: "attachment", attachmentId, disposition: "inline", mimeType: "text/html" },
+        });
+        const suffix = url.relativeUrl.slice(ASSET_ROUTE_PREFIX.length + 1);
+        const separator = suffix.indexOf("/");
+        const token = suffix.slice(0, separator);
+        const file = suffix.slice(separator + 1);
+        const asset = yield* resolveAsset(token, file, (session, id, inline) =>
+          Effect.succeed(session === "viewer" && id === attachmentId && inline === verified),
+        );
+        expect(asset).toMatchObject({ kind: "file", mimeType: "text/html" });
+        if (verified) expect(asset).not.toHaveProperty("download");
+        else expect(asset).toHaveProperty("download", true);
+        expect(yield* resolveAsset(token, file, () => Effect.succeed(false))).toBeNull();
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("checks the device and current attachment grant on every signed request", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;

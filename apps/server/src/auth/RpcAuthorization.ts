@@ -385,6 +385,7 @@ const requiredScopesForRpcCall = (
 const resourceMethods = new Set<string>([
   WS_METHODS.serverProbe,
   WS_METHODS.serverRefreshProviders,
+  WS_METHODS.serverGetUsageSummary,
   WS_METHODS.projectsCreateNew,
   WS_METHODS.projectsReadFile,
   WS_METHODS.projectsListEntries,
@@ -423,6 +424,7 @@ const providerAccountMethods = new Set<string>([
   WS_METHODS.providerAuthRemoveMethod,
   WS_METHODS.providerAuthLogout,
   WS_METHODS.providerAuthSubscribe,
+  WS_METHODS.providerInstallSubscribe,
 ]);
 
 const decodeProviderTarget = Schema.decodeUnknownSync(Schema.toType(ProviderSetupInput));

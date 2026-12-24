@@ -8,11 +8,19 @@ import {
   type ProviderInstanceConfig,
   type ProviderInstanceMutation,
 } from "@t3tools/contracts";
+import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+
+import {
+  parseAttachmentFileExtension,
+  parseThreadSegmentFromAttachmentId,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
 
 type Principal = Pick<EnvironmentSessionPrincipalShape, "sessionId" | "subject" | "scopes">;
 
@@ -376,6 +384,38 @@ export const mayReadWorkspaceRoot = (sessionId: string, workspaceRoot: string) =
     Effect.map((rows) => rows.length > 0),
   );
 
+const decodeRenderItem = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ toolName: Schema.String, output: Schema.Unknown })),
+);
+
+// A render is a tool result, not a message upload. Match the same reference as the
+// timeline, and never let a copied reference in another thread convey access.
+export const mayReadHtmlRender = Effect.fn("DeviceResources.mayReadHtmlRender")(function* (
+  sessionId: string,
+  attachmentId: string,
+) {
+  if (parseAttachmentFileExtension(attachmentId) !== "html") return false;
+  const segment = parseThreadSegmentFromAttachmentId(attachmentId);
+  if (segment === null || segment === "pending") return false;
+  const sql = yield* SqlClient.SqlClient;
+  const items = yield* sql<{ threadId: string; payload: string }>`
+    SELECT thread_id AS threadId, payload_json AS payload
+    FROM orchestration_v2_projection_turn_items
+    WHERE type = 'dynamic_tool' AND status = 'completed' AND inline_work_output = 1
+      AND instr(payload_json, ${attachmentId}) > 0
+  `;
+  for (const row of items) {
+    if (toSafeThreadAttachmentSegment(row.threadId) !== segment) continue;
+    const item = decodeRenderItem(row.payload);
+    if (
+      Option.isSome(item) &&
+      htmlRenderFromToolItem(item.value)?.attachmentId === attachmentId &&
+      (yield* mayReadThread(sessionId, row.threadId))
+    ) return true;
+  }
+  return false;
+});
+
 export const attachmentThread = Effect.fn("DeviceResources.attachmentThread")(function* (
   sessionId: string,
   attachmentId: string,
@@ -400,6 +440,20 @@ export const ownedProviderIds = Effect.fn("DeviceResources.ownedProviderIds")(fu
   `;
   return new Set(rows.map((row) => row.id));
 });
+
+// Sharing a model exposes its account's quota, never credentials, credit actions or sign-in links.
+function sharedUsageLimits(provider: ServerProvider) {
+  const limits = provider.usageLimits;
+  if (!limits) return {};
+  return {
+    usageLimits: {
+      checkedAt: limits.checkedAt,
+      windows: limits.windows,
+      ...(limits.zeroSpendCap !== undefined ? { zeroSpendCap: limits.zeroSpendCap } : {}),
+      ...(limits.unavailable ? { unavailable: { reason: limits.unavailable.reason } } : {}),
+    },
+  };
+}
 
 export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(function* (
   sessionId: string,
@@ -431,12 +485,14 @@ export const visibleProviders = Effect.fn("DeviceResources.visibleProviders")(fu
         instanceId: provider.instanceId,
         driver: provider.driver,
         ...(provider.displayName ? { displayName: provider.displayName } : {}),
+        ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
         enabled: provider.enabled,
         installed: provider.installed,
         version: provider.version,
         status: provider.status,
         auth: { status: provider.auth.status },
         checkedAt: provider.checkedAt,
+        ...sharedUsageLimits(provider),
         models,
         slashCommands: [],
         skills: [],

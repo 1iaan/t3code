@@ -210,6 +210,28 @@ export const CodexDriver: ProviderDriver<
         ? { ...config, homePath: environmentHome }
         : config;
     const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
+    // Codex refuses to start if an explicit CODEX_HOME is missing. Only create
+    // server-assigned device homes, including ones saved before this fix.
+    if (config.homePath && homeLayout.effectiveHomePath === config.homePath) {
+      const deviceRoot = pathService.join((yield* ServerConfig.ServerConfig).secretsDir, "device-codex");
+      const id = pathService.basename(config.homePath);
+      if (
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) &&
+        config.homePath === pathService.join(deviceRoot, id)
+      ) {
+        yield* fileSystem.makeDirectory(config.homePath, { recursive: true, mode: 0o700 }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderDriverError({
+                driver: DRIVER_KIND,
+                instanceId,
+                detail: "Could not create the device's private Codex home.",
+                cause,
+              }),
+          ),
+        );
+      }
+    }
     const continuationIdentity = codexContinuationIdentity(homeLayout);
     const stampInstance = withInstanceIdentity({
       instanceId,

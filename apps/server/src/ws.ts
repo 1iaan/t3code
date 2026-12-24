@@ -126,12 +126,15 @@ import {
   serverProviderCheckStamps,
   serverProviderDeltas,
   type UsageLimitSourceSnapshot,
+  UsageReadError,
   usageLimitSourceCheckStamps,
   type FilesystemBrowseFailure,
   FilesystemBrowseError,
   AssetWorkspaceContextNotFoundError,
   AssetWorkspaceContextResolutionError,
   SOURCE_CONTROL_MEDIA_ASSET,
+  type ChatAttachment,
+  type OrchestrationMessageContext,
   ChatAttachmentId,
   PersistChatAttachmentsError,
   RpcClientId,
@@ -310,6 +313,7 @@ import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts"
 import * as DeviceExecution from "./auth/DeviceExecution.ts";
 import {
   attachmentThread,
+  mayReadHtmlRender,
   mayReadThread,
   mayReadWorkspaceRoot,
   visibleProviders,
@@ -2555,6 +2559,52 @@ export const layerWsRpc = (
         );
       };
 
+      // Reply and thread chips are references. Check the target on the server;
+      // keep the original context on the command and validate uploads independently.
+      const maySendDeviceMessage = Effect.fn("ws.maySendDeviceMessage")(function* (
+        message: {
+          readonly attachments: ReadonlyArray<ChatAttachment>;
+          readonly context?: OrchestrationMessageContext | undefined;
+        },
+        retained: ReadonlyArray<ChatAttachment> = [],
+      ) {
+        const context = message.context;
+        if (!context) return yield* maySendDeviceAttachments(currentSessionId, message, retained);
+        if (context.guest !== undefined) return false;
+        const attachments = [];
+        const checked = new Set<string>();
+        const { environmentId } = yield* serverEnvironment.getDescriptor;
+        for (const record of context.records) {
+          if ("payload" in record) return false;
+          if (record.kind === "image" || record.kind === "file") {
+            attachments.push(record);
+            continue;
+          }
+          if (record.kind !== "response" && record.kind !== "thread") return false;
+          const source = record.kind === "response" ? record.citation : record;
+          if (source.environmentId !== environmentId) return false;
+          for (const target of [source, ...(record.kind === "response" ? record.subagents ?? [] : [])]) {
+            if (target.environmentId !== undefined && target.environmentId !== environmentId) return false;
+            if (checked.has(target.threadId)) continue;
+            if (!(yield* mayReadThread(currentSessionId, target.threadId))) return false;
+            checked.add(target.threadId);
+          }
+          if (record.kind === "response") {
+            const item = yield* orchestrationEngine.getTurnItem({
+              threadId: record.citation.threadId,
+              itemId: record.itemId,
+            });
+            if (item?.type !== "assistant_message" || item.messageId !== record.citation.messageId)
+              return false;
+          }
+        }
+        return yield* maySendDeviceAttachments(
+          currentSessionId,
+          { attachments: message.attachments, context: { ...context, records: attachments } },
+          retained,
+        );
+      }, Effect.orElseSucceed(() => false));
+
       const authorizeDeviceCommand = Effect.fn("ws.authorizeDeviceCommand")(function* (
         command: OrchestrationV2Command,
       ) {
@@ -2635,8 +2685,7 @@ export const layerWsRpc = (
                 return messages.get(run.userMessageId)?.attachments ?? [];
               }).pipe(Effect.mapError(denied));
               if (
-                !(yield* maySendDeviceAttachments(
-                  currentSessionId,
+                !(yield* maySendDeviceMessage(
                   { attachments, context: command.context },
                   retained,
                 ))
@@ -2648,7 +2697,7 @@ export const layerWsRpc = (
         }
         if (
           command.type !== "message.dispatch" ||
-          !(yield* maySendDeviceAttachments(currentSessionId, command)) ||
+          !(yield* maySendDeviceMessage(command)) ||
           command.guestMessageId !== undefined ||
           command.sourcePlanRef !== undefined
         )
@@ -2703,15 +2752,24 @@ export const layerWsRpc = (
           }
         : null;
 
+      const deviceProviders = Effect.flatMap(providerRegistry.getProviders, (catalog) =>
+        visibleProviders(currentSessionId, catalog).pipe(Effect.orDie),
+      );
+
       const loadDeviceServerConfig = Effect.fn("ws.loadDeviceServerConfig")(function* () {
-        const catalog = yield* providerRegistry.getProviders;
         const owned = yield* ownedProviderIds(currentSessionId).pipe(Effect.orDie);
-        const providers = yield* visibleProviders(currentSessionId, catalog).pipe(Effect.orDie);
+        const providers = yield* deviceProviders;
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const instances = Object.fromEntries(
           providers.map((provider) => [
             provider.instanceId,
-            { driver: provider.driver, enabled: provider.enabled, config: {} },
+            {
+              driver: provider.driver,
+              enabled: provider.enabled,
+              ...(provider.displayName ? { displayName: provider.displayName } : {}),
+              ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
+              config: {},
+            },
           ]),
         );
         const deviceSettings = ServerSettings.redactServerSettingsForClient(
@@ -3382,7 +3440,7 @@ export const layerWsRpc = (
                   request.workspaceStrategy.branch === undefined &&
                   request.reuseExistingThread !== true &&
                   request.initialMessage !== undefined &&
-                  (yield* maySendDeviceAttachments(currentSessionId, request.initialMessage)) &&
+                  (yield* maySendDeviceMessage(request.initialMessage)) &&
                   (yield* DeviceExecution.mayExecute({
                     device: currentSessionId,
                     projectId: request.projectId,
@@ -3812,6 +3870,22 @@ export const layerWsRpc = (
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
             if (restricted) {
+              if (input.limitsOnly === true) {
+                const providers = yield* deviceProviders;
+                yield* Effect.forEach(
+                  providers.filter(
+                    (p) =>
+                      p.enabled &&
+                      (input.instanceId === undefined || p.instanceId === input.instanceId),
+                  ),
+                  (provider) =>
+                    providerRegistry.refreshUsageLimits(provider.instanceId, {
+                      fresh: input.fresh === true,
+                    }),
+                  { concurrency: 4, discard: true },
+                );
+                return { providers: yield* deviceProviders };
+              }
               const owned = yield* ownedProviderIds(currentSessionId).pipe(Effect.orDie);
               if (input.instanceId && owned.has(input.instanceId)) {
                 yield* providerRegistry.refreshInstance(input.instanceId);
@@ -4043,7 +4117,20 @@ export const layerWsRpc = (
           providerAuth.subscribe(input, currentSessionId),
         [WS_METHODS.providerInstallStart]: (input) => providerInstallation.start(input),
         [WS_METHODS.providerInstallCancel]: (input) => providerInstallation.cancel(input),
-        [WS_METHODS.providerInstallSubscribe]: (input) => providerInstallation.subscribe(input),
+        [WS_METHODS.providerInstallSubscribe]: (input) => {
+          const states = providerInstallation.subscribe(input);
+          if (!restricted) return states;
+          // The CLI installation is shared by the host. Only report progress to its users.
+          return states.pipe(
+            Stream.map((state) => ({
+              ...state,
+              operationId: null,
+              executablePath: null,
+              canRemove: false,
+              message: null,
+            })),
+          );
+        },
         [WS_METHODS.providerInstallRemove]: (input) => providerInstallation.remove(input),
         [WS_METHODS.serverUpdateServer]: (input) => serverSelfUpdate.update(input),
         [WS_METHODS.serverGetNpmRelease]: (input) => npmRelease.get(input),
@@ -4239,7 +4326,28 @@ export const layerWsRpc = (
           processResourceMonitor.readHistory(input),
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
           resourceTelemetry.readHistory(input),
-        [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
+        [WS_METHODS.serverGetUsageSummary]: (input) =>
+          restricted
+            ? Effect.gen(function* () {
+                const allowed = new Set((yield* deviceProviders).map((p) => p.instanceId));
+                const summary = yield* usage.readSummary(input, allowed).pipe(
+                  Effect.mapError((error) =>
+                    error.reason === "invalidWindow"
+                      ? error
+                      : new UsageReadError({ reason: "scanFailed", detail: "Usage scan failed." }),
+                  ),
+                );
+                // A history scan can outlive the grant that started it.
+                const current = new Set((yield* deviceProviders).map((p) => p.instanceId));
+                if (!allowed.isSubsetOf(current)) {
+                  return yield* new UsageReadError({
+                    reason: "scanFailed",
+                    detail: "Provider access changed. Refresh usage.",
+                  });
+                }
+                return summary;
+              })
+            : usage.readSummary(input),
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
         [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,
         [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
@@ -4625,6 +4733,17 @@ export const layerWsRpc = (
                 new AssetWorkspaceContextNotFoundError({ resource: input.resource });
               if (input.resource._tag !== "attachment") return yield* denied();
               const attachmentId = input.resource.attachmentId;
+              if (
+                input.resource.disposition === "inline" &&
+                input.resource.mimeType === "text/html" &&
+                (yield* mayReadHtmlRender(currentSessionId, attachmentId).pipe(Effect.mapError(denied)))
+              ) {
+                return yield* issueAssetUrl({
+                  deviceSessionId: currentSessionId,
+                  deviceHtmlRender: true,
+                  resource: { _tag: "attachment", attachmentId, disposition: "inline" },
+                });
+              }
               if (!(yield* ownsPendingUpload(currentSessionId, attachmentId))) {
                 const thread = yield* attachmentThread(currentSessionId, attachmentId).pipe(
                   Effect.mapError(denied),
